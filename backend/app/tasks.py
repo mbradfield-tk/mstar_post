@@ -5,6 +5,8 @@ job queue. Every output goes to the run dir; case folders are only read.
 """
 from __future__ import annotations
 
+import math
+import os
 import shlex
 import sys
 from dataclasses import dataclass, field
@@ -39,6 +41,7 @@ class Task:
 
 
 def P(name, label, type="number", default=None, help="", group="", **kw) -> dict:
+    """A task parameter. Numbers may carry a range: gt (exclusive lower bound), min, max."""
     return {"name": name, "label": label, "type": type, "default": default,
             "help": help, "group": group, **kw}
 
@@ -55,6 +58,17 @@ def _opt(argv: list[str], flag: str, value) -> None:
         argv += [flag, str(value)]
 
 
+def _in_range(p: dict, v: float) -> None:
+    if not math.isfinite(v):
+        raise ValueError("must be a finite number")
+    if "gt" in p and not v > p["gt"]:
+        raise ValueError(f"must be greater than {p['gt']:g}")
+    if "min" in p and v < p["min"]:
+        raise ValueError(f"must be at least {p['min']:g}")
+    if "max" in p and v > p["max"]:
+        raise ValueError(f"must be at most {p['max']:g}")
+
+
 def coerce(task: Task, raw: dict) -> dict:
     """Validated params with defaults filled in."""
     out = {}
@@ -68,18 +82,23 @@ def coerce(task: Task, raw: dict) -> dict:
         try:
             if p["type"] == "number":
                 v = float(v)
+                _in_range(p, v)
             elif p["type"] == "integer":
                 v = int(v)
+                _in_range(p, v)
             elif p["type"] == "bool":
                 v = bool(v)
             elif p["type"] == "list":
                 v = shlex.split(v) if isinstance(v, str) else [str(x) for x in v]
+                # the values follow a flag on the command line: one starting with "-" would be an option
+                if any(x.startswith("-") for x in v):
+                    raise ValueError("a value cannot start with '-'")
             elif p["type"] == "select":
                 if v not in [o["value"] for o in p["options"]]:
                     raise ValueError(f"must be one of {[o['value'] for o in p['options']]}")
             else:
                 v = str(v)
-        except (TypeError, ValueError) as e:
+        except (TypeError, ValueError, OverflowError) as e:
             raise HTTPException(422, f"{p['label']}: {e}")
         out[p["name"]] = v
     return out
@@ -99,13 +118,22 @@ def default_label(task: Task, prm: dict, n_cases: int) -> str:
 _STEADY = ("time", "--time"), ("window", "--window"), ("tol", "--tol")
 
 
+def _moved(project: dict, case: dict) -> bool:
+    """The case folder is no longer <root>/<id> (relocated on its own)."""
+    return os.path.normpath(case["path"]) != os.path.normpath(os.path.join(project["root"], case["id"]))
+
+
 def _stats_argv(project: dict, cases: list[dict], run: Path) -> list[str]:
     argv = [config.STATS_SUMMARY_PY, str(config.STATS_SUMMARY)]
     if project["single"]:
-        argv += [project["root"], "--output-root", str(run)]
+        argv += [cases[0]["path"] if cases else project["root"], "--output-root", str(run)]
     else:
-        argv += [project["root"], "--batch", "--output-root", str(run),
-                 "--cases", *[c["id"] for c in cases]]
+        argv += [project["root"], "--batch", "--output-root", str(run)]
+        # the script finds --cases ids under the root; a relocated case is named with its folder
+        here = [c["id"] for c in cases if not _moved(project, c)]
+        if here:
+            argv += ["--cases", *here]
+        argv += [f"--case-dir={c['id']}={c['path']}" for c in cases if _moved(project, c)]
         _opt(argv, "--ref-case", project.get("ref_case"))
     return argv
 
@@ -130,9 +158,9 @@ def rename_body_argv(run: Path, ref_case: str | None = None) -> list[str]:
 
 _STEADY_PARAMS = [
     P("time", "Steady-state start [s]", help="blank = auto-detect from the mean velocity plateau",
-      group="Steady state"),
-    P("window", "Detection window [s]", default=1.0, group="Steady state"),
-    P("tol", "Drift tolerance [-]", default=0.02, group="Steady state"),
+      group="Steady state", min=0),
+    P("window", "Detection window [s]", default=1.0, group="Steady state", gt=0),
+    P("tol", "Drift tolerance [-]", default=0.02, group="Steady state", gt=0),
 ]
 
 STATS = Task(
@@ -145,7 +173,7 @@ STATS = Task(
                 "dispersion, heat transfer or zoning on top.",
     params=[
         *_STEADY_PARAMS,
-        P("mix_rsd", "Mixing RSD threshold [%]", default=5.0, group="Steady state",
+        P("mix_rsd", "Mixing RSD threshold [%]", default=5.0, group="Steady state", gt=0,
           help="a tracer counts as mixed when its RSD stays below this"),
         P("means_vars", "Means-table variables", "list",
           help="blank = default list (dissipation, velocity, power number, ...); the All results "
@@ -198,22 +226,23 @@ DISPERSION = Task(
     params=[
         *_STEADY_PARAMS,
         P("disp_time", "Dispersion start time [s]", help="blank = a(t) plateau",
-          group="Dispersion"),
+          group="Dispersion", min=0),
         P("sigma", "Interfacial tension [N/m]", help="blank = input.xml surface tension",
-          group="Dispersion"),
-        P("rho_continuous", "Continuous-phase density [kg/m3]", help="blank = input.xml", group="Dispersion"),
+          group="Dispersion", gt=0),
+        P("rho_continuous", "Continuous-phase density [kg/m3]", help="blank = input.xml", group="Dispersion",
+          gt=0),
         P("dispersed_fraction", "Dispersed fraction [-]", help="blank = minority fraction from Fluid.txt",
-          group="Dispersion"),
+          group="Dispersion", gt=0, max=1),
         P("vessel_diameter", "Vessel diameter [m]", help="checks a0 against the flat interface",
-          group="Dispersion"),
-        P("min_d_dx", "Min drop size [dx]", default=4.0, group="Dispersion"),
-        P("min_voxels", "Min drop volume [voxels]", default=8.0, group="Dispersion"),
-        P("eps_ratio", "Local/mean eps ratio", default=1.0, group="Dispersion"),
-        P("k_phi", "Holdup correction k_phi", default=0.0, group="Dispersion"),
-        P("diff_c", "Solute diffusivity, continuous phase [m2/s]", group="Mass transfer",
+          group="Dispersion", gt=0),
+        P("min_d_dx", "Min drop size [dx]", default=4.0, group="Dispersion", gt=0),
+        P("min_voxels", "Min drop volume [voxels]", default=8.0, group="Dispersion", min=0),
+        P("eps_ratio", "Local/mean eps ratio", default=1.0, group="Dispersion", gt=0),
+        P("k_phi", "Holdup correction k_phi", default=0.0, group="Dispersion", min=0),
+        P("diff_c", "Solute diffusivity, continuous phase [m2/s]", group="Mass transfer", gt=0,
           help="enables the two-film estimate (global averages): k_c, k_d, K_oc a, extraction time; typical liquids 1e-9"),
-        P("diff_d", "Solute diffusivity, dispersed phase [m2/s]", group="Mass transfer"),
-        P("partition", "Distribution coefficient m = C_d*/C_c* [-]", group="Mass transfer",
+        P("diff_d", "Solute diffusivity, dispersed phase [m2/s]", group="Mass transfer", gt=0),
+        P("partition", "Distribution coefficient m = C_d*/C_c* [-]", group="Mass transfer", gt=0,
           help="equilibrium ratio dispersed/continuous; needed for K_oc a and the extraction time"),
         P("dc0", "Initial driving force C_c - C_d/m [mol/m3]", group="Mass transfer",
           help="optional: initial transfer rate N0 [mol/s]"),
@@ -227,7 +256,7 @@ DISPERSION = Task(
         P("reuse", "Reuse earlier results when VTK files are gone", "bool", True, group="Outputs",
           help="VOF-drop and uniformity metrics of cases whose .vtp/.vti output was deleted are taken "
                "from the newest earlier dispersion run of this project; the rest is recomputed"),
-        P("workers", "Frames analysed in parallel", "integer", 4, group="Outputs",
+        P("workers", "Frames analysed in parallel", "integer", 4, group="Outputs", min=1,
           help="processes reading the VTK frames side by side (same results as 1); each holds one frame "
                "in memory, about 35 bytes per voxel (5 GB for a 149 M-cell grid)"),
     ],
@@ -273,10 +302,10 @@ GAS_LIQUID = Task(
         P("route", "Transfer route", "select", "free-surface", group="Gas-liquid system",
           options=[{"value": "free-surface", "label": "Free surface only (no sparged or entrained gas)"}],
           help="the gas reaches the liquid through the free surface alone; needs M-Star's free-surface model"),
-        P("diffusivity", "Gas diffusivity in the liquid [m2/s]", group="Gas-liquid system", required=True,
+        P("diffusivity", "Gas diffusivity in the liquid [m2/s]", group="Gas-liquid system", required=True, gt=0,
           help="of the dissolved gas in the liquid, e.g. O2 in water at 25 C: 2.1e-9"),
-        P("nu", "Liquid kinematic viscosity [m2/s]", group="Gas-liquid system", help="blank = input.xml"),
-        P("renewal_length", "Surface renewal length L [m]", group="Gas-liquid system",
+        P("nu", "Liquid kinematic viscosity [m2/s]", group="Gas-liquid system", help="blank = input.xml", gt=0),
+        P("renewal_length", "Surface renewal length L [m]", group="Gas-liquid system", gt=0,
           help="Higbie contact time t_c = L / surface speed; blank = half the tank diameter"),
         *_STEADY_PARAMS,
         P("local", "Local estimate from the VTK output", "bool", True, group="Local estimate",
@@ -285,7 +314,7 @@ GAS_LIQUID = Task(
         P("reuse", "Reuse earlier results when VTK files are gone", "bool", True, group="Local estimate",
           help="the local estimate of cases whose .vtp/.vti output was deleted is taken from the newest "
                "earlier Gas-Liquid Mass Transfer run of this project; the rest is recomputed"),
-        P("workers", "Frames analysed in parallel", "integer", 4, group="Local estimate",
+        P("workers", "Frames analysed in parallel", "integer", 4, group="Local estimate", min=1,
           help="processes reading the VOF surface frames side by side (same results as 1)"),
     ],
     build=_gas_liquid_build,
@@ -310,7 +339,9 @@ def _zoner_build(project: dict, cases: list[dict], prm: dict, run: Path) -> list
     cmds = []
     for c, d in zip(cases, _per_case_dirs(cases, run)):
         argv = [config.ZONER_PY, str(config.ZONER), c["path"], "--output-dir", str(d),
-                "--no-plots", "--no-render"]  # CSVs + zones.vti only; the app draws the figures
+                "--no-plots", "--no-render"]  # CSVs only; the app draws the figures
+        if not prm.get("vti"):
+            argv.append("--no-vti")
         for name, flag in (("variable", "--variable"), ("n_zones", "--n-zones"),
                            ("time", "--time"), ("steady_on", "--steady-on"),
                            ("tol", "--tol"), ("window", "--window"),
@@ -332,27 +363,31 @@ ZONER = Task(
                 "liquid cells (non-zero velocity) of all GPU blocks are used. Writes "
                 "zones.csv, heterogeneity.csv, zoner_summary.csv (one row of scalar results), "
                 "the zone maps as data (zone_slices.csv + zone_slice_<view>.csv), the plot data "
-                "(histogram, exposure CDF, profiles, zone weights, time trace) as CSVs and "
-                "zones.vti. Plots > Zones compares the zones of all cases.",
+                "(histogram, exposure CDF, profiles, zone weights, time trace) as CSVs and, on "
+                "request, zones.vti. Plots > Zones compares the zones of all cases.",
     params=[
         P("variable", "Variables", "list", "edr",
           help="aliases: edr, tke, velocity, shear, tracer, kolmogorov, micromixing"),
-        P("n_zones", "Number of zones", "integer", help="blank = auto (silhouette)"),
-        P("time", "Averaging start [s]",
+        P("n_zones", "Number of zones", "integer", help="blank = auto (silhouette)", min=2),
+        P("time", "Averaging start [s]", min=0,
           help="blank = steady-state detection (last 25 % of the run without a plateau); frames from "
                "this time to the last one are averaged, with 'Instantaneous field' it is the frame analysed"),
         P("steady_on", "Steady state on", "select", "variable",
           options=[{"value": "variable", "label": "variable"},
                    {"value": "power", "label": "power"}]),
-        P("tol", "Drift tolerance", default=0.02),
-        P("window", "Window [s]", default=1.0),
+        P("tol", "Drift tolerance", default=0.02, gt=0),
+        P("window", "Window [s]", default=1.0, gt=0),
         P("linear", "Cluster linear values", "bool", False),
         P("log_bins", "Fixed log bins", "bool", False),
         P("instantaneous", "Instantaneous field", "bool", False,
           help="analyse one instantaneous frame instead of the time average: its statistics "
                "scatter from frame to frame"),
-        P("min_zone_frac", "Min sub-zone fraction", default=0.005),
+        P("min_zone_frac", "Min sub-zone fraction", default=0.005, min=0, max=0.99,
+          help="smaller sub-zones, and whole value classes, are merged into their neighbour"),
         P("no_impeller_zone", "No impeller zone", "bool", False),
+        P("vti", "Write zones.vti", "bool", False,
+          help="the zone classes as a volume file for ParaView (about 0.5 GB per case and variable "
+               "on a 150 M-cell grid); the app does not need it"),
     ],
     build=_zoner_build,
 )
@@ -376,8 +411,8 @@ UA = Task(
                 "coefficient when the wall conducts (heat_transfer/calc_ua.py), run per case. "
                 "Writes ua.csv (time series of T, Q, UA, U and the lumped model).",
     params=[P("body", "Body name", "string", help="blank = the static body with a thermal boundary condition"),
-            P("wall_temp", "Wall temperature [K]", help="blank = from input.xml / the body's Stats file"),
-            P("t_start", "Start time [s]", default=0.0), P("t_end", "End time [s]")],
+            P("wall_temp", "Wall temperature [K]", help="blank = from input.xml / the body's Stats file", gt=0),
+            P("t_start", "Start time [s]", default=0.0, min=0), P("t_end", "End time [s]", gt=0)],
     build=_ua_build,
 )
 

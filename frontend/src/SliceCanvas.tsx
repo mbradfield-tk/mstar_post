@@ -3,6 +3,7 @@ import { fmt } from "./api";
 import ColorLegend, { drawLegend, savePng, type LegendInfo } from "./ColorLegend";
 import { cmapLut, colorize, hexRgb, luminance, shadeLic, smoothed, upsample } from "./cmap";
 import type { Plane } from "./plane";
+import { settle, useCapture, usePending, type CaptureProps } from "./capture";
 
 const AX = "xyz";
 const MAX_SMOOTH_PX = 4e6;   // cap on upsampled pixels per plane
@@ -51,7 +52,7 @@ export type Region = { pts: number[][]; closed: boolean; shape?: RegionShape; in
 function SliceCanvas({ plane, cmap, range, log, title, onLine, tool = "none", height = 480,
                        legend, overlay, exportName = "slice", background = "#f8fafc", smooth = false,
                        region, regionShape = "polygon", onRegionPoint, onRegionClose, onRegionDrag, onPoint, marker,
-                       loading = "", stale = false, loadingLate = false }: {
+                       loading = "", stale = false, loadingLate = false, ...cap }: CaptureProps & {
   loading?: string;       // note while the wanted plane is on the way ("" = it is the one drawn)
   stale?: boolean;        // the plane drawn is of another field than the wanted one: dimmed
   loadingLate?: boolean;  // show the note only when loading takes a while (same field, next frame)
@@ -88,6 +89,7 @@ function SliceCanvas({ plane, cmap, range, log, title, onLine, tool = "none", he
   const [zv, setZv] = useState({ s: 1, tx: 0, ty: 0 });
   const drag = useRef<{ x: number; y: number; tx: number; ty: number } | null>(null);
   const shapeStart = useRef<number[] | null>(null);
+  const { pending, track } = usePending();  // the plane is being coloured (after the colour table is in)
 
   useEffect(() => { setPick(null); if (!lineMode) setLine(null); }, [lineMode]);
   // a probe line belongs to the plane it was picked on
@@ -135,6 +137,7 @@ function SliceCanvas({ plane, cmap, range, log, title, onLine, tool = "none", he
   useEffect(() => {
     let live = true;
     if (!plane || !ref.current) return;
+    const done = track();
     cmapLut(cmap).then((lut) => {
       if (!live || !ref.current) return;
       const cv = ref.current;
@@ -153,8 +156,8 @@ function SliceCanvas({ plane, cmap, range, log, title, onLine, tool = "none", he
       cv.height = plane.h * s;
       const img = lic ? shadeLic(px, plane.w, plane.h, lic, s, overlay!.licMode) : px;
       cv.getContext("2d")!.putImageData(new ImageData(img, cv.width, cv.height), 0, 0);
-    });
-    return () => { live = false; };
+    }).finally(done);
+    return () => { live = false; done(); };
   }, [plane, cmap, range[0], range[1], log, lic, overlay?.licMode, background, smooth, smoothScale]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const anyOverlay = !!overlay?.lines?.length || !!line || !!region?.pts.length || !!marker;
@@ -176,6 +179,39 @@ function SliceCanvas({ plane, cmap, range, log, title, onLine, tool = "none", he
     drawOverlay(ctx, plane, cw, ch, overlay, line, 1 / zv.s, region, marker);
   }, [plane, cw, ch, overlay?.lines, overlay?.lineColor, line, zv.s, region, marker?.join(), anyOverlay]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  // the full plane with overlays, title and legend (PNG and movie frames)
+  const compose = async (): Promise<HTMLCanvasElement | null> => {
+    if (!plane || !ref.current) return null;
+    const lut = await cmapLut(cmap);
+    const W = Math.max(1200, Math.round(cw)), H = Math.round(W / aspect);
+    const k = W / 1200, titleH = Math.round(40 * k), legW = Math.round(170 * k);
+    const out = document.createElement("canvas");
+    out.width = W + legW;
+    out.height = H + titleH;
+    const ctx = out.getContext("2d")!;
+    ctx.fillStyle = "#fff";
+    ctx.fillRect(0, 0, out.width, out.height);
+    ctx.fillStyle = "#111";
+    ctx.font = `600 ${Math.round(18 * k)}px system-ui, sans-serif`;
+    ctx.textBaseline = "middle";
+    ctx.fillText(`${title ?? exportName}   ${AX[plane.axis]} = ${fmt(plane.pos)} m`
+      + (plane.time !== null ? `   t = ${fmt(plane.time)} s` : ""), 10 * k, titleH / 2);
+    ctx.imageSmoothingEnabled = smooth;
+    ctx.drawImage(ref.current, 0, titleH, W, H);
+    ctx.save();
+    ctx.translate(0, titleH);
+    drawOverlay(ctx, plane, W, H, overlay, line, k, region, marker);
+    ctx.restore();
+    if (legend) drawLegend(ctx, { x: W + 16 * k, y: titleH + 10 * k, w: legW - 26 * k, h: H - 20 * k },
+                           lut, range, log, legend);
+    return out;
+  };
+  // a movie frame: once the plane on screen has been coloured
+  useCapture(cap, async () => {
+    await settle(() => pending.current === 0);
+    return compose();
+  });
+
   if (!plane) return <div className="slice empty muted" style={{ height }}>{loading || (title ?? "no data")}</div>;
 
   const world = (e: React.MouseEvent) => {
@@ -196,29 +232,8 @@ function SliceCanvas({ plane, cmap, range, log, title, onLine, tool = "none", he
   const dragShape = tool === "region" && regionShape !== "polygon";
 
   const exportPng = async () => {
-    const lut = await cmapLut(cmap);
-    const W = Math.max(1200, Math.round(cw)), H = Math.round(W / aspect);
-    const k = W / 1200, titleH = Math.round(40 * k), legW = Math.round(170 * k);
-    const out = document.createElement("canvas");
-    out.width = W + legW;
-    out.height = H + titleH;
-    const ctx = out.getContext("2d")!;
-    ctx.fillStyle = "#fff";
-    ctx.fillRect(0, 0, out.width, out.height);
-    ctx.fillStyle = "#111";
-    ctx.font = `600 ${Math.round(18 * k)}px system-ui, sans-serif`;
-    ctx.textBaseline = "middle";
-    ctx.fillText(`${title ?? exportName}   ${AX[plane.axis]} = ${fmt(plane.pos)} m`
-      + (plane.time !== null ? `   t = ${fmt(plane.time)} s` : ""), 10 * k, titleH / 2);
-    ctx.imageSmoothingEnabled = smooth;
-    ctx.drawImage(ref.current!, 0, titleH, W, H);
-    ctx.save();
-    ctx.translate(0, titleH);
-    drawOverlay(ctx, plane, W, H, overlay, line, k, region, marker);
-    ctx.restore();
-    if (legend) drawLegend(ctx, { x: W + 16 * k, y: titleH + 10 * k, w: legW - 26 * k, h: H - 20 * k },
-                           lut, range, log, legend);
-    savePng(out, exportName);
+    const out = await compose();
+    if (out) savePng(out, exportName);
   };
 
   return (
@@ -230,6 +245,9 @@ function SliceCanvas({ plane, cmap, range, log, title, onLine, tool = "none", he
         <button onClick={() => setZv({ s: 1, tx: 0, ty: 0 })} disabled={zv.s === 1 && !zv.tx && !zv.ty}
                 title="reset zoom (drag to pan when zoomed)">1:1</button>
         <button onClick={exportPng} title="PNG of the full plane with legend">PNG</button>
+        {cap.onMovie && cap.captureKey && (
+          <button onClick={() => cap.onMovie!(cap.captureKey!)} disabled={cap.movieBusy}
+                  title="MP4 movie of this plane over the time steps set under Movie">MP4</button>)}
         <span className="pane-info muted mono" title={hover}>
           {AX[plane.axis]} = {fmt(plane.pos)} m ({plane.index}/{plane.count})
           {plane.time !== null && <> | t = {fmt(plane.time)} s</>}

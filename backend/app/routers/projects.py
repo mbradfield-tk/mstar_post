@@ -13,8 +13,8 @@ import time
 import zipfile
 from pathlib import Path
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
-from fastapi.responses import FileResponse
+from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
 import numpy as np
 
@@ -23,6 +23,7 @@ from app import caseid
 from app import cases as cases_mod
 from app.auth import Identity, current_user, require_manage, require_user
 from app.paths import safe_child, safe_path
+from app.routers.fs import _attachment, _Sink
 
 router = APIRouter(prefix="/api/projects", tags=["projects"])
 catalog = APIRouter(prefix="/api/cases", tags=["cases"])
@@ -221,7 +222,10 @@ def _safe_info(c: dict) -> dict | None:
 def patch_project(pid: str, body: ProjectPatch, me: Identity = Depends(require_user)) -> dict:
     p = load(pid)
     if body.name is not None:
-        p["name"] = body.name
+        name = body.name.strip()
+        if not name:
+            raise HTTPException(422, "project name cannot be empty")
+        p["name"] = name
     if body.notes is not None:
         p["notes"] = body.notes
     for k in META_KEYS:
@@ -525,7 +529,8 @@ def run_timeseries(pid: str, name: str) -> list[dict]:
 @router.get("/{pid}/runs/{name}/series")
 def run_series(pid: str, name: str, file: str, columns: list[str] = Query(...),
                cases: list[str] | None = Query(None), max_points: int = 4000) -> dict:
-    """{case: {t, columns}} from <run>/<case>/<file>, subsampled to max_points."""
+    """{case: {t, columns}} from <run>/<case>/<file>, at most 2 * max_points + 2 rows per case
+    (cases.decimate_idx: min and max of each bucket of each column kept)."""
     if Path(file).name != file or not file.endswith(".csv"):
         raise HTTPException(422, "file must be a CSV name")
     p = load(pid)
@@ -585,6 +590,61 @@ def run_series_stats(pid: str, name: str, file: str, columns: list[str] = Query(
     return out
 
 
+# <summary file> + (mtime, size) -> its table; the files do not change once a run is done
+_SUMMARY_CACHE: dict[str, tuple[tuple[int, int], dict]] = {}
+_SUMMARY_ROWS = 100
+
+
+def _read_table(f: Path, max_rows: int) -> dict:
+    """A CSV as {columns, rows, truncated}: numbers as numbers, columns named "case" as text
+    (ids like 0100 or 1e3 are not numbers)."""
+    with open(f, newline="") as fh:
+        reader = csv.reader(fh)
+        try:
+            columns = next(reader)
+        except StopIteration:
+            return {"columns": [], "rows": [], "truncated": False}
+        ids = {i for i, c in enumerate(columns) if c.strip().lower() == "case"}
+        rows = []
+        for i, r in enumerate(reader):
+            if i >= max_rows:
+                return {"columns": columns, "rows": rows, "truncated": True}
+            rows.append([v if j in ids else _num(v) for j, v in enumerate(r)])
+    return {"columns": columns, "rows": rows, "truncated": False}
+
+
+@router.get("/{pid}/runs/{name}/summaries")
+def run_summaries(pid: str, name: str) -> dict:
+    """The per-case scalar results of a run in one reply: every <sub folder>/.../*_summary.csv
+    (ua_summary.csv, zoner_summary.csv; one row each) as {files: [{path (relative to the run),
+    columns, rows, truncated}], failed: [path]}. Read like /csv, at most 100 rows per file."""
+    run = safe_child(_dir(pid) / "runs", name)
+    if not run.is_dir():
+        raise HTTPException(422, "not a run folder")
+    files, failed = [], []
+    for root, dirs, names in os.walk(run):
+        dirs.sort()
+        if Path(root) == run:
+            continue
+        for n in sorted(names):
+            if not n.endswith("_summary.csv"):
+                continue
+            rel = (Path(root) / n).relative_to(run).as_posix()
+            try:
+                f = safe_child(run, rel)
+                st = f.stat()
+                key = (st.st_mtime_ns, st.st_size)
+                hit = _SUMMARY_CACHE.get(str(f))
+                if not hit or hit[0] != key:
+                    if len(_SUMMARY_CACHE) > 5000:
+                        _SUMMARY_CACHE.clear()
+                    hit = _SUMMARY_CACHE[str(f)] = (key, _read_table(f, _SUMMARY_ROWS))
+                files.append({"path": rel, **hit[1]})
+            except (OSError, UnicodeDecodeError, csv.Error, HTTPException):
+                failed.append(rel)
+    return {"files": files, "failed": failed}
+
+
 # ------------------------------------------------------------------ files
 
 @router.post("/{pid}/rename-body")
@@ -625,21 +685,7 @@ def get_file(pid: str, path: str, download: bool = False):
 
 @router.get("/{pid}/csv")
 def get_csv(pid: str, path: str, max_rows: int = 50000) -> dict:
-    f = safe_child(_dir(pid), path)
-    with open(f, newline="") as fh:
-        reader = csv.reader(fh)
-        try:
-            columns = next(reader)
-        except StopIteration:
-            return {"columns": [], "rows": [], "truncated": False}
-        # ids stay text: a case folder named 0100 or 1e3 must not come back as a number
-        ids = {i for i, c in enumerate(columns) if c.strip().lower() == "case"}
-        rows = []
-        for i, r in enumerate(reader):
-            if i >= max_rows:
-                return {"columns": columns, "rows": rows, "truncated": True}
-            rows.append([v if j in ids else _num(v) for j, v in enumerate(r)])
-    return {"columns": columns, "rows": rows, "truncated": False}
+    return _read_table(safe_child(_dir(pid), path), max_rows)
 
 
 def _num(v: str):
@@ -650,15 +696,37 @@ def _num(v: str):
         return v
 
 
+# already compressed: stored as they are
+_ZIP_STORED = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".gz", ".bz2", ".xz", ".zip", ".7z", ".mesh", ".pdf"}
+
+
 @router.get("/{pid}/zip")
-def get_zip(pid: str, background: BackgroundTasks, path: str = "runs"):
+def get_zip(pid: str, path: str = "runs"):
+    """A file or folder of the project as a zip, streamed while it is built (nothing is
+    written to disk): text deflated at level 1, compressed formats stored. A file that
+    cannot be opened (removed meanwhile, e.g. by a running job) is left out."""
     base = safe_child(_dir(pid), path)
-    out = config.CACHE_DIR / f"export_{pid}_{time.time_ns()}.zip"
-    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
-        files = [base] if base.is_file() else sorted(base.rglob("*"))
-        for f in files:
-            if f.is_file():
-                z.write(f, f.relative_to(base.parent))
-    background.add_task(out.unlink, missing_ok=True)
-    return FileResponse(out, filename=f"{pid}_{base.name}.zip",
-                        media_type="application/zip")
+    files = [base] if base.is_file() else [f for f in sorted(base.rglob("*")) if f.is_file()]
+
+    def gen():
+        sink = _Sink()
+        with zipfile.ZipFile(sink, "w", allowZip64=True) as z:
+            for f in files:
+                try:
+                    src = open(f, "rb")
+                    info = zipfile.ZipInfo.from_file(f, f.relative_to(base.parent).as_posix())
+                except OSError:
+                    continue
+                with src:
+                    if f.suffix.lower() not in _ZIP_STORED:
+                        info.compress_type = zipfile.ZIP_DEFLATED
+                        info._compresslevel = 1
+                    with z.open(info, "w", force_zip64=True) as dst:
+                        while chunk := src.read(1 << 20):
+                            dst.write(chunk)
+                            if len(sink.buf) >= 1 << 20:
+                                yield sink.take()
+                yield sink.take()
+        yield sink.take()
+    return StreamingResponse(gen(), media_type="application/zip",
+                             headers=_attachment(f"{pid}_{base.name}.zip"))

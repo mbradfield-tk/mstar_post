@@ -93,14 +93,23 @@ async def rerun(jid: str, me: Identity = Depends(require_user)) -> dict:
 
 @router.get("/jobs/{jid}/log")
 def log(jid: str, offset: int = 0, limit: int = 256 * 1024) -> dict:
+    """Up to `limit` bytes of the job log from byte `offset`; offset < 0 = its last `limit`
+    bytes. {start (first byte of the text: > 0 on a tail read = earlier output was left out),
+    offset (the next byte to ask for = start + bytes read), size, text}."""
     p = Path(_job(jid)["run_dir"]) / "job.log"
     if not p.is_file():
-        return {"offset": 0, "size": 0, "text": ""}
+        return {"start": 0, "offset": 0, "size": 0, "text": ""}
     size = p.stat().st_size
-    start = max(0, size - limit) if offset < 0 else min(offset, size)
+    tail = offset < 0
+    start = max(0, size - limit) if tail else min(offset, size)
     with open(p, "rb") as fh:
         fh.seek(start)
         raw = fh.read(max(8, limit))
+    if tail and start > 0:  # a tail may begin inside a UTF-8 character: start at the next one
+        k = 0
+        while k < min(3, len(raw)) and raw[k] & 0xC0 == 0x80:
+            k += 1
+        start, raw = start + k, raw[k:]
     if start + len(raw) < size:  # more to come: do not cut a UTF-8 character in two
         for k in range(1, min(4, len(raw)) + 1):
             b = raw[-k]
@@ -111,7 +120,7 @@ def log(jid: str, offset: int = 0, limit: int = 256 * 1024) -> dict:
                 break
     # the next offset counts the bytes read: re-encoding the decoded text would drift on
     # output that is not valid UTF-8 or on a character cut at the end of the chunk
-    return {"offset": start + len(raw), "size": size, "text": raw.decode(errors="replace")}
+    return {"start": start, "offset": start + len(raw), "size": size, "text": raw.decode(errors="replace")}
 
 
 @router.websocket("/jobs/ws")

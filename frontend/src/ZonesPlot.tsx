@@ -1,11 +1,11 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import type Plotly from "plotly.js-dist-min";
 import { api, caseName, download, fmt, toCsv, type CsvTable, type Project, type Run } from "./api";
 import Plot from "./Plot";
 import { caseColor, type PlotStyle } from "./PlotStyle";
 import { fmtPct, pct, PCT_HELP, runStamp, selectedCaseIds } from "./results";
-import { fmtG, groupedLimits, loadZonerCases, loadZoneSlice, loadZoneSliceMetas, turboScale, zoneColors, zoneKey, zonerRuns,
-         type ZoneCase, type ZoneSlice, type ZoneSliceMeta } from "./zoner";
+import { FEW_FRAMES, fmtG, groupedLimits, loadZonerCases, loadZoneSlice, loadZoneSliceMetas, SOURCE_LABEL, turboScale, zoneColors, zoneKey, zonerRuns,
+         type FieldSource, type ZoneCase, type ZoneSlice, type ZoneSliceMeta } from "./zoner";
 
 // Plots > Zones: the cfd_zoner cross-case comparison drawn by the app from the per-case
 // CSVs of all finished CFD zoner runs (newest run per case and variable).
@@ -25,10 +25,18 @@ const COLOR_MODES: [ColorMode, string, string][] = [
   ["continuous", "zone mean", "zones colored by their mean on one continuous (log) scale"],
   ["pct", "% of case mean", "zone mean as % of the case's global mean"],
 ];
+// heterogeneity.csv keys of the current cfd_zoner. Runs made before the block-based metrics carry other
+// keys (eta2_between_zone, zone_contrast, grad_index, significant_gradients): other quantities, never
+// drawn under these names; those cases stay blank here and keep their old columns in Tables.
 const HET: [string, string][] = [
-  ["eta2_between_zone", "eta2 between zones (variance fraction)"], ["cv", "coefficient of variation"],
-  ["zone_contrast", "zone contrast (max / min zone mean)"], ["grad_index", "normalized gradient index"],
+  ["eta2_between_blocks", "eta2 between blocks (variance fraction, blocks of D / 4)"], ["cv", "coefficient of variation"],
+  ["zone_contrast_vol10", "zone contrast (highest / lowest 10 % of the volume)"],
+  ["block_grad_index", "block gradient index (global means per impeller diameter)"],
 ];
+const SIGNIFICANT = "significant_spatial_gradients";
+const oldMetrics = (z: ZoneCase) => !(HET[0][0] in z.het) && "eta2_between_zone" in z.het;
+const SOURCE_SHORT: Record<FieldSource, string> = { mstar: "M-Star time avg", frames: "frame avg", frame: "1 frame", "": "" };
+const WARN: CSSProperties = { background: "var(--differs)", borderLeft: "3px solid var(--banner-text)", borderRadius: 4, padding: "5px 10px", margin: "6px 0" };
 const shortZone = (label: string) => label.replace(/\s*\(mean .*\)\s*$/, "");
 // per-case data (slices, tables, colors) is keyed by the zoner output folder and the state of its run,
 // never by the position in the shown list: a render with a changed case list must not read the data
@@ -103,6 +111,14 @@ export default function ZonesPlot({ project, style, active, refCase }: {
   const colors = useMemo(() => new Map(sel.map((z) => [z.caseId, caseColor(style, z.caseId, project.cases.findIndex((c) => c.id === z.caseId))])),
     [sel, style, caseIds]); // eslint-disable-line react-hooks/exhaustive-deps
   const shown: Shown = useMemo(() => ({ sel, names, colors }), [sel, names, colors]);
+  // what the shown cases were analysed from: different sources, or an average over few frames, are not comparable
+  const sources = useMemo(() => {
+    const nm = (z: ZoneCase) => names.get(z.caseId) ?? z.caseId;
+    const by = new Map<FieldSource, string[]>();
+    for (const z of sel) if (z.sourceKind) by.set(z.sourceKind, [...(by.get(z.sourceKind) ?? []), nm(z)]);
+    const few = sel.filter((z) => z.sourceKind === "frames" && z.nFrames !== null && z.nFrames < FEW_FRAMES).map((z) => `${nm(z)} (${z.nFrames})`);
+    return { mixed: by.size > 1 ? [...by.entries()] : [], few };
+  }, [sel, names]);
   const nHidden = ofVar.length - avail.length;
   const refZ = ofVar.find((z) => z.caseId === refCase) ?? null;
   const unit = sel[0]?.unit ?? ofVar[0]?.unit ?? "";
@@ -135,11 +151,24 @@ export default function ZonesPlot({ project, style, active, refCase }: {
               <label key={z.caseId} className="small" title={`${z.caseId}\nrun: ${z.run.label ?? z.run.name}${z.source ? `\n${z.source}` : ""}`}>
                 <input type="checkbox" checked={!excluded.includes(z.caseId)}
                   onChange={(e) => setExcluded(e.target.checked ? excluded.filter((x) => x !== z.caseId) : [...excluded, z.caseId])} />
-                {caseName(project, z.caseId)} <span className="muted">{z.classes.length} zones</span></label>))}
+                {caseName(project, z.caseId)} <span className="muted">{z.classes.length} zones{z.sourceKind ? `, ${SOURCE_SHORT[z.sourceKind]}${z.sourceKind === "frames" && z.nFrames !== null ? ` of ${z.nFrames}` : ""}` : ""}</span></label>))}
           </div>
         </details>
       </div>
       <div className="small muted">{SECTIONS.find(([s]) => s === section)?.[2]}. Each case comes from the newest finished CFD zoner run that includes it.</div>
+      {sources.mixed.length > 0 && (
+        <div className="small" style={WARN}>
+          <b>The shown cases were not analysed from the same kind of field.</b>{" "}
+          {sources.mixed.map(([k, ns], i) => <span key={k}>{i ? "; " : ""}{SOURCE_LABEL[k]}: {ns.join(", ")}</span>)}.{" "}
+          M-Star's Time-Avg array is the solver's average over every time step, a frame average covers only the output frames
+          from the steady start on, and one frame is a snapshot: their zone means, CV and percentiles are not the same quantity.
+          Compare cases of one source, or run the CFD zoner again so that all cases use the same one.
+        </div>)}
+      {sources.few.length > 0 && (
+        <div className="small" style={WARN}>
+          <b>Time average over few output frames:</b> {sources.few.join(", ")}. An average over fewer than {FEW_FRAMES} frames
+          is still close to a snapshot of a turbulent field: its CV, upper percentiles and extreme zones are overestimated.
+        </div>)}
       {!sel.length ? <div className="muted">No case selected.</div>
         : section === "maps" ? <ZoneMaps project={project} shown={shown} style={style} view={view} setView={setView} colorMode={colorMode} setColorMode={setColorMode} unit={unit} />
         : section === "bars" ? <ZoneBars shown={shown} style={style} variable={variable} unit={unit} />
@@ -373,8 +402,12 @@ function ZoneBars({ shown: { sel, names, colors }, style, variable, unit }: { sh
         {figs.het.map(([k, data, layout]) => (
           <Plot key={k} data={data} layout={layout} height={Math.round(300 * style.heightScale)} exportName={`heterogeneity_${k}`} style={style} />))}
       </div>
-      <div className="small muted">Significant local-vs-global gradients (eta2 and contrast above the run's thresholds):{" "}
-        {sel.map((z, i) => <span key={z.caseId}>{i ? ", " : ""}{nm(z)}: <b>{z.het.significant_gradients ? "yes" : "no"}</b></span>)}</div>
+      <div className="small muted">Significant spatial gradients (eta2 between blocks and zone contrast above the run's thresholds):{" "}
+        {sel.map((z, i) => <span key={z.caseId}>{i ? ", " : ""}{nm(z)}: <b>{Number.isFinite(z.het[SIGNIFICANT]) ? (z.het[SIGNIFICANT] ? "yes" : "no") : "—"}</b></span>)}</div>
+      {sel.some(oldMetrics) && (
+        <div className="small muted">Blank / —: {sel.filter(oldMetrics).map(nm).join(", ")} {sel.filter(oldMetrics).length > 1 ? "come" : "comes"} from
+          a CFD zoner run made before the block-based metrics. Its eta2 between zones, zone contrast and gradient index were other quantities
+          (they followed the zone count and the grid) and are listed under their old names in Tables only; run the CFD zoner again to compare.</div>)}
     </>
   );
 }
@@ -548,9 +581,9 @@ function ZoneTables({ shown: { sel, names: nameOf }, refZ, refName, variable }: 
   const hetRows = sel.map((z, i) => [names[i], ...hetKeys.map((k) => (Number.isFinite(z.het[k]) ? z.het[k] : null))]);
   const cell = (v: number | null, k: string) => {
     if (v === null) return "";
-    if (k === "significant_gradients") return v ? "yes" : "no";
+    if (k.startsWith("significant_")) return v ? "yes" : "no";
     const r = refZ && refZ.het[k];
-    const p = typeof r === "number" && k !== "significant_gradients" ? pct(v, r) : null;
+    const p = typeof r === "number" && Number.isFinite(r) ? pct(v, r) : null;
     return <>{fmt(v)}{p !== null && <span className="muted small"> {fmtPct(p)}</span>}</>;
   };
   return (

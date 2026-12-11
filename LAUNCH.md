@@ -15,6 +15,8 @@ Two ways to run it:
 
 The work is attributed to the account everywhere (project owner, job user, case-id markers).
 
+Use **Rename** on a project card or table row on the Projects dashboard to change its display name. Its project ID, case folders, runs and saved settings remain unchanged.
+
 ### Logging in
 
 1. **SSH tunnel (no password typed in the browser):** `ssh -N -L 5045:localhost:5045 <you>@<server>` and open http://localhost:5045. The app sees the owner of the tunnel's socket and logs you in as that account.
@@ -33,7 +35,7 @@ cd /data/mstar/python_tools/mstar_post/frontend && npm run build   # build the U
 sudo systemctl start mstar-post && systemctl status mstar-post
 ```
 
-Requirements: `mstar_user` exists (no sudo rights needed; the installer adds the narrow rule), accounts that run jobs are in group `mstar` (needed so the service and the user can both write the run folders), and `mstar_user` can read the case folders (for the viewer and case tables). Optional: FreeCAD (`freecadcmd`, `apt install freecad`) for the 3D preview of STEP/IGES files in the Files tab (STL needs nothing).
+Requirements: `mstar_user` exists (no sudo rights needed; the installer adds the narrow rule), accounts that run jobs are in group `mstar` (needed so the service and the user can both write the run folders), and `mstar_user` can read the case folders (for the viewer and case tables). Optional: FreeCAD (`freecadcmd`, `apt install freecad`) for the 3D preview of STEP/IGES files in the Files tab (STL needs nothing). ffmpeg (`apt install ffmpeg`, with libx264) for the Viewer's MP4 movies (without it the Record button answers 501).
 
 Updating: `git pull`, `npm run build` in `frontend/`, `sudo systemctl restart mstar-post`. After a change to `deploy/helpers/` also run `sudo deploy/update_helpers.sh` (the service uses the root-owned copies in `/usr/local/libexec/mstar_post`, not the repo files); `curl localhost:5045/api/health` shows `helpers_stale: true` when that is due. Re-run `install.sh` after changing the tool paths or the sudoers rule.
 
@@ -73,6 +75,8 @@ cd /data/mstar/python_tools/mstar_post
 ```bash
 cd frontend && npm run build
 ```
+
+Running `./run.sh` again stops the same account's personal instance on the requested port and starts a new one. If the hosted service is active, it instead restarts that service and exits; systemd may request administrator authentication (or, when `SUDO_ASKPASS` is set, sudo uses that askpass program). Server overrides and arguments are refused in that case. Either restart interrupts running jobs. An instance owned by another account or an unrelated application is not stopped.
 
 Settings (environment variables):
 

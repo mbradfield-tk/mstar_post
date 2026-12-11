@@ -1,4 +1,5 @@
-import { api, type Project, type Run, type RunSeriesFile } from "./api";
+import { useEffect, useRef, useState } from "react";
+import { api, type CsvTable, type Project, type Run, type RunSeriesFile } from "./api";
 
 // Shared logic for the Results overviews: which columns of a run's outputs are the
 // "key results" and how to load one row per case from a run (means tables of the
@@ -55,8 +56,12 @@ export const KEY_METRICS: [RegExp, string][] = [
   [/^U \[/, "U"],
   [/^Q_wall \[/, "Q wall"],
   [/^global mean \(/, "Zoner global mean"],
-  [/^eta2 between zones \(/, "eta2 between zones"],
+  [/^eta2 between blocks \(/, "eta2 between blocks"],
   [/^CV \(/, "CV"],
+  [/^zone contrast 10 % volume \(/, "Zone contrast (10 % volume)"],
+  [/^block gradient index \(/, "Block gradient index"],
+  // zoner runs made before the metrics were put on fixed-size blocks: other quantities, own columns
+  [/^eta2 between zones \(/, "eta2 between zones"],
   [/^zone contrast \(/, "Zone contrast"],
   [/^gradient index \(/, "Gradient index"],
 ];
@@ -194,15 +199,26 @@ async function readRunResults(project: Project, run: Run, full: boolean): Promis
     }
     return { columns, rows, valueNote: "steady-state means" };
   }
-  // per-case tasks: their scalar summaries first (ua_summary.csv), then the final time-series values;
-  // all files are requested together
+  // per-case tasks: their scalar summaries first (ua_summary.csv; one request for all of them), then
+  // the final time-series values (series_stats: the last finite value of the whole column, six numbers
+  // per column instead of the plotted series); everything is requested together
   const summaries = caseSummaryFilesOf(run);
   let partial = false;
-  const [sums, files] = await Promise.all([
-    Promise.all(summaries.map((f) => api.csv(project.id, `${run.path}/${f}`).catch(() => { partial = true; return null; }))),
-    runSeriesFiles(project.id, run)]);
-  summaries.forEach((f, k) => {
-    const t = sums[k];
+  const readSummaries = async (): Promise<Map<string, CsvTable | null>> => {
+    if (!summaries.length) return new Map();
+    try {
+      const r = await api.runSummaries(project.id, run.name);
+      const got = new Map<string, CsvTable | null>(r.files.map((f) => [f.path, f]));
+      if (summaries.some((f) => !got.has(f))) partial = true;  // unreadable or gone meanwhile
+      return got;
+    } catch {  // e.g. a backend that does not know the endpoint yet: file by file
+      const ts = await Promise.all(summaries.map((f) => api.csv(project.id, `${run.path}/${f}`).catch(() => { partial = true; return null; })));
+      return new Map(summaries.map((f, k) => [f, ts[k]]));
+    }
+  };
+  const [sums, files] = await Promise.all([readSummaries(), runSeriesFiles(project.id, run)]);
+  summaries.forEach((f) => {
+    const t = sums.get(f);
     if (!t || !t.rows.length) return;
     const cid = caseOfPath(project, f);
     const name = f.slice(f.lastIndexOf("/") + 1);
@@ -212,15 +228,15 @@ async function readRunResults(project: Project, run: Run, full: boolean): Promis
     rows.set(cid, row);
   });
   const wants = files.map((f) => (full ? f.columns : pickMetrics(f.columns.map((c) => ({ col: c, source: f.file }))).map((m) => m.col)));
-  const series = await Promise.all(files.map((f, k) => (wants[k].length ? api.runSeries(project.id, run.name, f.file, wants[k]) : null)));
+  const finals = await Promise.all(files.map((f, k) => (wants[k].length ? api.runSeriesStats(project.id, run.name, f.file, wants[k]) : null)));
   files.forEach((f, k) => {
-    const s = series[k];
+    const s = finals[k];
     if (!s) return;
     for (const [cid, d] of Object.entries(s)) {
       const row = rows.get(cid) ?? {};
       for (const c of wants[k]) {
-        const v = (d.columns[c] ?? []).filter((x): x is number => x !== null);
-        if (v.length && row[c] === undefined) row[c] = v[v.length - 1];
+        const v = d[c]?.last;
+        if (typeof v === "number" && row[c] === undefined) row[c] = v;
       }
       rows.set(cid, row);
     }
@@ -228,6 +244,56 @@ async function readRunResults(project: Project, run: Run, full: boolean): Promis
   });
   return { columns, rows, partial: partial || undefined,
     valueNote: summaries.length ? "script results (final values for time series)" : files.length ? "final values" : "none" };
+}
+
+// Which finished runs of a job type (newest first) have to be read for "per case the newest run that
+// has it wins": a run is left out when newer runs that were read hold a row for every case it was
+// started for (params.cases), and waits while the runs that may still supply those rows are on their
+// way (a newer run can lack a case that failed in it). Runs without a case list and custom scripts
+// (their tables may name other cases) are always read. load = to request now, pending = not settled yet.
+export function runsToLoad(done: Run[], loaded: Record<string, RunResults | undefined>, failed: Record<string, unknown> = {}): { load: Run[]; pending: number } {
+  const covered = new Set<string>(), promised = new Set<string>();
+  const load: Run[] = [];
+  let waiting = 0;
+  for (const r of done) {
+    const key = runStamp(r), res = loaded[key];
+    if (res) { for (const c of res.rows.keys()) covered.add(c); continue; }
+    if (key in failed) continue;
+    const ids = runCaseIds(r);
+    if (ids && r.task !== "custom_script") {
+      if (ids.every((c) => covered.has(c))) continue;
+      if (ids.every((c) => covered.has(c) || promised.has(c))) { waiting++; continue; }
+    }
+    load.push(r);
+    ids?.forEach((c) => promised.add(c));
+  }
+  return { load, pending: load.length + waiting };
+}
+
+// The results of the finished runs of a job type for a merged view, read newest first and only as far
+// as needed (runsToLoad); kept per run stamp, so a run made again (same folder, new times) is read again.
+export function useNewestResults(project: Project, runs: Run[], read: (p: Project, r: Run) => Promise<RunResults>) {
+  const [loaded, setLoaded] = useState<Record<string, RunResults>>({});
+  const [failed, setFailed] = useState<Record<string, string>>({});  // run stamp -> why it could not be read
+  const done = newestFirst(runs.filter((r) => r.status === "done" || r.status === "unknown"));
+  const stamps = done.map(runStamp).join("|");
+  const asked = useRef(new Set<string>());  // requests on their way or answered
+  const { load, pending } = runsToLoad(done, loaded, failed);
+  // a changed run list asks the runs that failed again
+  useEffect(() => setFailed((f) => (Object.keys(f).length ? {} : f)), [stamps]);
+  useEffect(() => {
+    for (const r of load) {
+      const key = runStamp(r);
+      if (asked.current.has(key)) continue;
+      asked.current.add(key);
+      read(project, r).then((res) => setLoaded((m) => ({ ...m, [key]: res })), (e) => {
+        asked.current.delete(key);
+        setFailed((f) => ({ ...f, [key]: `${r.label ?? r.name}: ${e instanceof Error ? e.message : String(e)}` }));
+      });
+    }
+  }, [stamps, load.map(runStamp).join("|")]); // eslint-disable-line react-hooks/exhaustive-deps
+  const errors = done.map((r) => failed[runStamp(r)]).filter(Boolean);
+  return { done, stamps, loaded, pending, error: errors.length ? errors.join("; ") : null };
 }
 
 // the stats summary's long tables: one row per case x Stats file x variable with mean/std

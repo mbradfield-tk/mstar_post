@@ -70,6 +70,11 @@ def _file_response(request: Request, f: Path, media_type: str) -> Response:
                     headers={"ETag": etag, "Content-Encoding": "gzip", **_REVALIDATE})
 
 
+def _unreadable(e: ValueError, where: str = "") -> HTTPException:
+    """409 for a file that is still being written (vtkio.Incomplete), 422 for anything else."""
+    return HTTPException(409 if isinstance(e, vtkio.Incomplete) else 422, f"{where}{e}")
+
+
 def _case(path: str) -> Path:
     d = safe_path(path)
     if not d.is_dir():
@@ -174,7 +179,7 @@ def plane(request: Request, path: str, file: str, array: str, comp: str = "mag",
     except KeyError:
         raise HTTPException(404, f"no array '{array}' in {f.name}")
     except ValueError as e:
-        raise HTTPException(422, str(e))
+        raise _unreadable(e)
     return _plane_response(request, p, *p["data"].shape, enc, etag)
 
 
@@ -192,7 +197,7 @@ def plane_vec(request: Request, path: str, file: str, array: str, axis: int | No
     except KeyError:
         raise HTTPException(404, f"no array '{array}' in {f.name}")
     except ValueError as e:
-        raise HTTPException(422, str(e))
+        raise _unreadable(e)
     return _plane_response(request, p, *p["data"].shape[1:], enc, etag)
 
 
@@ -203,7 +208,7 @@ def fluid_center(path: str, file: str) -> dict:
     try:
         return vtkio.fluid_bounds(f)
     except ValueError as e:
-        raise HTTPException(422, str(e))
+        raise _unreadable(e)
 
 
 @router.get("/mean")
@@ -215,6 +220,8 @@ def mean(path: str, file: str, array: str, comp: str = "mag", mask: bool = True)
         return vtkio.volume_mean(f, array, comp, mask)
     except KeyError:
         raise HTTPException(404, f"no array '{array}' in {f.name}")
+    except ValueError as e:
+        raise _unreadable(e)
 
 
 @router.get("/line")
@@ -230,6 +237,8 @@ def line(path: str, file: str, array: str, p0: str, p1: str, comp: str = "mag",
         return vtkio.line_profile(f, array, comp, a, b, max(2, min(n, 5000)))
     except KeyError:
         raise HTTPException(404, f"no array '{array}' in {f.name}")
+    except ValueError as e:
+        raise _unreadable(e)
 
 
 _MESH_TYPES = {"stl": "model/stl", "mesh": "application/octet-stream"}
@@ -262,7 +271,7 @@ def region_series(body: RegionReq) -> dict:
     except KeyError:
         raise HTTPException(404, f"no array '{body.array}'")
     except ValueError as e:
-        raise HTTPException(422, str(e))
+        raise _unreadable(e)
     return {"frames": [{"file": f, **r} for f, r in zip(body.files, rows)]}
 
 
@@ -278,7 +287,8 @@ class PointReq(BaseModel):
 @router.post("/point")
 def point(body: PointReq) -> dict:
     """Value of the cell nearest to point p in each of the given .vti files (one file =
-    the current frame, many = a time series at the point)."""
+    the current frame, many = a time series at the point; of several files, one that is
+    still being written gives a blank row with incomplete: True)."""
     case = _case(body.path)
     if len(body.p) != 3:
         raise HTTPException(422, "p must be [x, y, z]")
@@ -290,8 +300,13 @@ def point(body: PointReq) -> dict:
             rows.append({"file": f, **vtkio.point_value(_vtk_file(case, f), body.array, body.comp, body.p, body.mask)})
         except KeyError:
             raise HTTPException(404, f"no array '{body.array}' in {f}")
+        except vtkio.Incomplete as e:
+            if len(body.files) == 1:
+                raise _unreadable(e)
+            rows.append({"file": f, "value": None, "cell": [], "center": [], "inside": False, "solid": None,
+                         "unit": "", "time": None, "incomplete": True})
         except ValueError as e:
-            raise HTTPException(422, f"{f}: {e}")
+            raise _unreadable(e, f"{f}: ")
     return {"points": rows}
 
 
@@ -315,9 +330,11 @@ def surface(request: Request, path: str, file: str, max_tris: int = 400_000, fmt
 @router.get("/surface_warm")
 def surface_warm(path: str, file: list[str] = Query(...), max_tris: int = 400_000, fmt: str = "mesh") -> dict:
     """Queue background conversion of several surfaces (e.g. the next time steps of a
-    VOF surface) so they are served from the disk cache when the user gets there."""
+    VOF surface, nearest first) so they are served from the disk cache when the user gets
+    there. At most 40 time steps count, and the request replaces what still waits for the
+    same output (vtkio.warm_surfaces)."""
     case = _case(path)
-    files = [_vtk_file(case, x) for x in file[:200]]
+    files = [_vtk_file(case, x) for x in file[:vtkio.WARM_FRAMES * vtkio.WARM_BLOCKS]]
     return {"queued": vtkio.warm_surfaces(files, max(1000, max_tris), _fmt(fmt))}
 
 
@@ -331,6 +348,8 @@ def iso(request: Request, path: str, file: str, array: str, level: float, comp: 
                                    max(1000, max_tris), fmt)
     except KeyError:
         raise HTTPException(404, f"no array '{array}' in {f.name}")
+    except ValueError as e:
+        raise _unreadable(e)
     return _file_response(request, out, _MESH_TYPES[fmt])
 
 
@@ -346,7 +365,7 @@ def streamlines(request: Request, path: str, file: str, array: str, axis: int | 
     except KeyError:
         raise HTTPException(404, f"no array '{array}' in {f.name}")
     except ValueError as e:
-        raise HTTPException(422, str(e))
+        raise _unreadable(e)
     return _file_response(request, out, "application/octet-stream")
 
 

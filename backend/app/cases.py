@@ -203,15 +203,18 @@ def _table(path: str, mtime_ns: int):
 
 
 def decimate_idx(values: np.ndarray, max_points: int) -> np.ndarray:
-    """Row indices keeping the min and max of every bucket (<= 2 * max_points
-    points) so peaks of turbulent traces survive, unlike a plain stride. Rows of
-    `values` with only NaN keep their first sample. values: (n, k) or (n,)."""
+    """Row indices keeping the min and max of every bucket of every column, so peaks of
+    turbulent traces survive, unlike a plain stride. The max_points buckets are shared out
+    over the columns (max_points // columns buckets each): at most 2 * max_points + 2 rows
+    come back however many columns are asked for. Buckets without a finite value keep their
+    first row. values: (n, k) or (n,); with k > max_points only the first max_points columns count."""
     n = len(values)
     max_points = max(1, max_points)
     if n <= max_points:
         return np.arange(n)
-    v = np.asarray(values, float).reshape(n, -1)
-    edges = np.linspace(0, n, max_points + 1).astype(int)[:-1]  # strictly increasing: n > max_points
+    v = np.asarray(values, float).reshape(n, -1)[:, :max_points]
+    buckets = max(1, max_points // v.shape[1])
+    edges = np.linspace(0, n, buckets + 1).astype(int)[:-1]  # strictly increasing: n > max_points >= buckets
     bucket = np.repeat(np.arange(len(edges)), np.diff(np.append(edges, n)))
     has = np.logical_or.reduceat(np.isfinite(v), edges, axis=0)  # (bucket, column)
     keep = [np.array([0, n - 1]), edges[~has.any(axis=1)]]
@@ -241,8 +244,8 @@ def _columns(header: list[str], columns: list[str]) -> list[int]:
 
 
 def series(stats_file: Path, columns: list[str], max_points: int = 4000) -> dict:
-    """Time series of the given columns, decimated to about max_points buckets
-    (min and max of each bucket kept)."""
+    """Time series of the given columns on shared times, decimated to at most
+    2 * max_points + 2 rows (decimate_idx: min and max of each bucket of each column kept)."""
     table = _table(str(stats_file), stats_file.stat().st_mtime_ns)
     if table is None:
         raise ValueError(f"{stats_file.name} is not a stats table")

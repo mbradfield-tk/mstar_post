@@ -70,6 +70,7 @@ function Session({ theme, setTheme }: { theme: Theme; setTheme: (t: Theme) => vo
   const lastOpened = localStorage.getItem("mstar_post.project");
   const [home, setHome] = useState(true);
   const [project, setProject] = useState<Project | null>(null);
+  const renamed = useRef<Record<string, string>>({});
   const [tab, setTab] = useState<Tab>("Cases");
   const [creating, setCreating] = useState(false);
   const [job, setJob] = useState<string | null>(null);
@@ -143,8 +144,11 @@ function Session({ theme, setTheme }: { theme: Theme; setTheme: (t: Theme) => vo
     scrolls.current = Object.fromEntries(Object.entries(scrolls.current).filter(([k]) => k === "home" || GLOBAL_TABS.includes(k)));
     if (!pid) return;
     let live = true;  // a slower reply of a project that is no longer the open one is dropped
+    const nameAtStart = renamed.current[pid];
     localStorage.setItem("mstar_post.project", pid);
-    api.project(pid).then((p) => { if (live) setProject(p); })
+    api.project(pid).then((p) => {
+      if (live) setProject(nameAtStart !== renamed.current[pid] ? { ...p, name: renamed.current[pid] } : p);
+    })
       .catch((e) => { if (live) { setError(e.message); setPid(null); setHome(true); } });
     return () => { live = false; };
   }, [pid]);
@@ -180,6 +184,18 @@ function Session({ theme, setTheme }: { theme: Theme; setTheme: (t: Theme) => vo
   const openFiles = useEvent(() => go("Files"));
   const openTheory = useEvent(() => go("Theory"));
   const openGpus = useEvent(() => go("GPUs"));
+
+  const rename = useEvent(async (p: ProjectSummary) => {
+    const name = await ui.prompt({ title: "Rename project", input: p.name, ok: "Rename",
+      body: <p>The project ID, case folders and run outputs will stay unchanged.</p> });
+    if (name === null || name.trim() === p.name) return;
+    try {
+      const updated = await api.patchProject(p.id, { name });
+      renamed.current[p.id] = updated.name;
+      setProjects((ps) => ps.map((s) => s.id === p.id ? { ...s, name: updated.name } : s));
+      setProject((cur) => cur?.id === p.id ? { ...cur, name: updated.name } : cur);
+    } catch (e) { setError((e as Error).message); }
+  });
 
   const del = useEvent(async (p: ProjectSummary) => {
     if (!await ui.confirm({ title: "Delete project?", ok: "Delete project", danger: true,
@@ -236,7 +252,7 @@ function Session({ theme, setTheme }: { theme: Theme; setTheme: (t: Theme) => vo
       <main>
         {showDash && (
           <Dashboard projects={projects} current={pid} lastOpened={lastOpened} onOpen={open} onNew={startNew}
-                     onDelete={del} onFiles={openFiles} onTheory={openTheory} onGpus={openGpus} />
+                     onRename={rename} onDelete={del} onFiles={openFiles} onTheory={openTheory} onGpus={openGpus} />
         )}
         {project && showTab && !GLOBAL_TABS.includes(tab) && (
           <Relocate key={project.id} project={project} onChange={(p) => {

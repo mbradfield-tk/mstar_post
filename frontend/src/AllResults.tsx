@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { caseName, download, fmt, toCsv, type Project, type Run } from "./api";
-import { COND, condOf, fmtPct, loadAllResults, newestFirst, pct, PCT_HELP, runStamp, selectedCaseIds,
-         type Cell, type Column, type RunResults } from "./results";
+import { COND, condOf, fmtPct, loadAllResults, pct, PCT_HELP, runStamp, selectedCaseIds, useNewestResults,
+         type Cell, type Column } from "./results";
 
 const when = (t: number | null) => (t ? new Date(t * 1000).toLocaleDateString() : "");
 const STORE = "mstar_post.allresults";
@@ -16,8 +16,6 @@ export default function AllResults({ project, runs, storeKey }: {
   project: Project; runs: Run[];  // one run or all runs of a job type, in any order
   storeKey: string;
 }) {
-  const [loaded, setLoaded] = useState<Record<string, RunResults>>({});
-  const [error, setError] = useState<string | null>(null);
   const [showPct, setShowPct] = useState(false);
   const [showStd, setShowStd] = useState(false);
   const [onlySelected, setOnlySelected] = useState(true);
@@ -28,18 +26,8 @@ export default function AllResults({ project, runs, storeKey }: {
   });
   useEffect(() => localStorage.setItem(store, JSON.stringify(picked)), [store, picked]);
 
-  // finished runs, newest results first; loaded results are kept per run stamp (a run made again is read again)
-  const done = newestFirst(runs.filter((r) => r.status === "done" || r.status === "unknown"));
-  const stamps = done.map(runStamp).join("|");
-  useEffect(() => {
-    let live = true;
-    setError(null);
-    done.filter((r) => !loaded[runStamp(r)]).forEach((r) =>
-      loadAllResults(project, r).then((res) => live && setLoaded((m) => ({ ...m, [runStamp(r)]: res })))
-        .catch((e) => live && setError(e.message)));
-    return () => { live = false; };
-  }, [stamps]); // eslint-disable-line react-hooks/exhaustive-deps
-  const pending = done.filter((r) => !loaded[runStamp(r)]).length;
+  // finished runs, newest results first; only the runs that supply a case are read
+  const { done, stamps, loaded, pending, error } = useNewestResults(project, runs, loadAllResults);
 
   const merged = useMemo(() => {
     const columns: Column[] = [];

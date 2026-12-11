@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { api, type Job, type Param, type Project, type TaskDef } from "./api";
+import { api, cachedRuns, cachedTasks, RUNS_CHANGED, type Job, type Param, type Project, type TaskDef } from "./api";
 import { useUser } from "./user";
+import { usePageVisible } from "./visible";
 
 type Values = Record<string, unknown>;
 
@@ -35,21 +36,31 @@ export default function RunView({ project, onSubmitted }: {
     io.observe(el);
     return () => io.disconnect();
   }, []);
-  const loadBase = () => api.runs(project.id).then((rs) => {
-    const ids = rs.filter((r) => r.task === "stats_summary" && r.status === "done")
-      .flatMap((r) => (Array.isArray(r.params?.cases) ? (r.params.cases as string[]) : []));
-    setBaseDone((old) => (old && old.size === new Set(ids).size && ids.every((id) => old.has(id)) ? old : new Set(ids)));
-  }).catch(() => undefined);
-  useEffect(() => { if (shown) loadBase(); }, [project.id, shown]); // eslint-disable-line react-hooks/exhaustive-deps
-  const missingBase = baseDone ? included.filter((c) => !baseDone.has(c.id)) : [];
-  // while the hint is on screen, a base summary that finishes takes it away without leaving the tab
+  // on screen and in a foreground browser tab; the shared run list is read again when the tab is
+  // shown and when a job of the project changes (RUNS_CHANGED from the jobs store), so a base
+  // summary that finishes takes the hint away without leaving the tab and nothing is polled
+  const live = usePageVisible() && shown;
+  const [runsRev, setRunsRev] = useState(0);
   useEffect(() => {
-    if (!shown || !missingBase.length) return;
-    const id = setInterval(loadBase, 15000);
-    return () => clearInterval(id);
-  }, [project.id, shown, missingBase.length]); // eslint-disable-line react-hooks/exhaustive-deps
+    if (!live) return;
+    const on = (e: Event) => { const d = (e as CustomEvent).detail; if (d === null || d === project.id) setRunsRev((r) => r + 1); };
+    window.addEventListener(RUNS_CHANGED, on);
+    return () => window.removeEventListener(RUNS_CHANGED, on);
+  }, [project.id, live]);
+  useEffect(() => {
+    if (!live) return;
+    let alive = true;
+    cachedRuns(project.id).then((rs) => {
+      if (!alive) return;
+      const ids = rs.filter((r) => r.task === "stats_summary" && r.status === "done")
+        .flatMap((r) => (Array.isArray(r.params?.cases) ? (r.params.cases as string[]) : []));
+      setBaseDone((old) => (old && old.size === new Set(ids).size && ids.every((id) => old.has(id)) ? old : new Set(ids)));
+    }).catch(() => undefined);
+    return () => { alive = false; };
+  }, [project.id, live, runsRev]);
+  const missingBase = baseDone ? included.filter((c) => !baseDone.has(c.id)) : [];
 
-  useEffect(() => { api.tasks().then(setTasks).catch((e) => setError(e.message)); }, []);
+  useEffect(() => { cachedTasks().then(setTasks).catch((e) => setError(e.message)); }, []);
   useEffect(() => { if (task) setValues(initial(task)); }, [task]);
 
   // selected cases the task cannot run on (their setting is known and differs); unknown = not flagged

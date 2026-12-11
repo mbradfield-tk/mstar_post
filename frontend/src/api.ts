@@ -66,8 +66,9 @@ export type SolveState = {
   wall_h?: number; eta_h?: number; iterations?: number; mups?: number; last_lines?: string[]; note?: string; error?: string;
 };
 export type RunSeriesFile = { file: string; columns: string[]; cases: string[] };
+// incomplete: the frame was still being written (blank row of a series; a single frame is refused with 409)
 export type PointValue = { file: string; value: number | null; cell: number[]; center: number[]; inside: boolean;
-  solid: boolean | null; unit: string; time: number | null };
+  solid: boolean | null; unit: string; time: number | null; incomplete?: boolean };
 // one result CSV of a run; long tables list [variable, source Stats file] pairs
 export type VarEntry = { run: string; path: string; case: string | null; kind: "series" | "table" | "long";
   columns: (string | [string, string])[]; cases: string[] };
@@ -198,6 +199,14 @@ export const api = {
     f.submit();
     f.remove();
   },
+  // Viewer movies (routers/movie.py): frames go to the server in order, it encodes the MP4
+  movieStart: (fps: number, name: string) => req<{ id: string }>("/api/movie", json("POST", { fps, name })),
+  movieFrame: (id: string, index: number, image: Blob) =>
+    req<{ frames: number }>(`/api/movie/${id}/frame?${qs({ index })}`,
+                            { method: "POST", headers: { "Content-Type": image.type || "image/jpeg" }, body: image }),
+  movieFinish: (id: string) => req<{ frames: number; bytes: number }>(`/api/movie/${id}/finish`, { method: "POST" }),
+  movieCancel: (id: string) => req<{ cancelled: string }>(`/api/movie/${id}`, { method: "DELETE" }),
+  movieFileUrl: (id: string) => `/api/movie/${id}/file`,
   uploadFiles: (parent: string, files: File[], overwrite = false) => {
     const fd = new FormData();
     fd.append("parent", parent);
@@ -236,6 +245,9 @@ export const api = {
   csv: (id: string, path: string) => req<CsvTable>(`/api/projects/${id}/csv?${qs({ path })}`),
   runTimeseries: (id: string, run: string) =>
     req<RunSeriesFile[]>(`/api/projects/${id}/runs/${encodeURIComponent(run)}/timeseries`),
+  // every per-case <case>/.../*_summary.csv of a run in one reply (path relative to the run)
+  runSummaries: (id: string, run: string) =>
+    req<{ files: ({ path: string } & CsvTable)[]; failed: string[] }>(`/api/projects/${id}/runs/${encodeURIComponent(run)}/summaries`),
   variables: (id: string) => req<VarEntry[]>(`/api/projects/${id}/variables`),
   runSeries: (id: string, run: string, file: string, columns: string[], cases?: string[]) =>
     req<Record<string, Series>>(
@@ -254,8 +266,9 @@ export const api = {
   rerunJob: (jid: string) => req<Job>(`/api/jobs/${jid}/rerun`, { method: "POST" }),
   renameJob: (jid: string, label: string) => req<Job>(`/api/jobs/${jid}`, json("PATCH", { label })),
   deleteJob: (jid: string) => req<{ deleted: string }>(`/api/jobs/${jid}`, { method: "DELETE" }),
-  jobLog: (jid: string, offset: number) =>
-    req<{ offset: number; size: number; text: string }>(`/api/jobs/${jid}/log?${qs({ offset })}`),
+  // offset < 0 = the last `limit` bytes; start = first byte of the text (> 0 on a tail read: earlier output left out)
+  jobLog: (jid: string, offset: number, limit?: number) =>
+    req<{ start?: number; offset: number; size: number; text: string }>(`/api/jobs/${jid}/log?${qs({ offset, limit })}`),
 
   inventory: (path: string) => req<Inventory>(`/api/case/inventory?${qs({ path })}`),
   stats: (path: string) => req<StatsFile[]>(`/api/case/stats?${qs({ path })}`),
@@ -291,7 +304,7 @@ export const api = {
   regionSeries: (path: string, files: string[], array: string, comp: string, axis: number | null, pos: number | null,
                  poly: number[][], mask = true, smooth = false) =>
     req<{ frames: { file: string; time: number | null; mean: number | null; std: number | null; min: number | null;
-                    max: number | null; n: number; n_region: number; unit: string }[] }>(
+                    max: number | null; n: number; n_region: number; unit: string; incomplete?: boolean }[] }>(
       "/api/case/region_series", json("POST", { path, files, array, comp, axis, pos, poly, mask, smooth })),
   surfaceUrl: (path: string, file: string, max_tris = 400000, fmt: "stl" | "mesh" = "stl") =>
     `/api/case/surface?${qs({ path, file, max_tris, fmt })}`,

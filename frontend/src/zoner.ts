@@ -7,6 +7,13 @@ import { caseOfDir, newestFirst, runStamp } from "./results";
 // exposure_cdf.csv, histogram.csv, profiles.csv) merged over runs, newest run per
 // case and variable. Replaces the script's former zoner_comparison figures.
 
+// What a case was analysed from (zoner_summary.csv "field source"): M-Star's own Time-Avg array, the
+// zoner's average over output frames, or one frame. They are not the same quantity.
+export type FieldSource = "mstar" | "frames" | "frame" | "";
+export const SOURCE_LABEL: Record<FieldSource, string> = {
+  mstar: "M-Star Time-Avg array", frames: "average of output frames", frame: "one instantaneous frame", "": "unknown" };
+export const FEW_FRAMES = 10;  // a frame average over fewer frames is flagged
+
 export type ZoneClass = { id: number; label: string; mean: number; std: number; min: number; max: number;
                           cells: number; volume: number; volFrac: number; contribution: number | null; upper: number | null };
 export type ZoneCase = {
@@ -17,6 +24,8 @@ export type ZoneCase = {
   tSel: number | null; tSteady: number | null;   // analysis time (last frame used) and steady start
   tAvg: number | null; nFrames: number | null;   // start of the averaging window and frames averaged
   source: string;                                // what was analysed, for tooltips
+  sourceKind: FieldSource;
+  steadyTrace: string;                           // where the steady start comes from (runs that record it)
 };
 export type ZoneSliceMeta = { view: string; title: string; uLabel: string; vLabel: string; u0: number; du: number; nu: number;
                               v0: number; dv: number; nv: number; coord: number };
@@ -54,8 +63,9 @@ async function readZoneCase(project: Project, run: Run, caseId: string, dir: str
     get("zones.csv"), get("heterogeneity.csv"), get("zone_weights.csv"), get("class_boundaries.csv"), get("zoner_summary.csv")]);
   if (!zones || !zones.rows.length) return null;
   const meanCol = zones.columns.findIndex((c) => c.startsWith("mean "));
-  // M-Star's own Time-Avg array and the zoner's average over the frames are the same quantity:
-  // cases with and without that array are compared under one variable
+  // M-Star's own Time-Avg array and the zoner's average over the frames are listed under one variable
+  // (the array name without "Time-Avg "); sourceKind tells them apart and Plots > Zones warns when
+  // the shown cases mix them
   const array = meanCol >= 0 ? zones.columns[meanCol].slice(5) : "";
   const variable = array.replace(/^Time-Avg /i, "");
   const w = new Map<number, number>(), up = new Map<number, number>();
@@ -82,9 +92,17 @@ async function readZoneCase(project: Project, run: Run, caseId: string, dir: str
   const vf = classes.reduce((s, c) => s + c.volFrac, 0);
   const globalMean = h.mstar_global_mean ?? h.global_mean ?? (vf ? classes.reduce((s, c) => s + c.volFrac * c.mean, 0) / vf : NaN);
   let alias = "", tSel: number | null = null, tSteady: number | null = null, tAvg: number | null = null, nFrames: number | null = null;
+  let fieldSource = "", steadyTrace = "";
   if (summary?.rows.length) {
     const r = summary.rows[0];
     summary.columns.forEach((c, i) => {
+      const t = c.match(/^(field source|steady trace) \((.*)\)$/);
+      if (t) {
+        const text = r[i] === null || r[i] === undefined ? "" : String(r[i]);
+        alias = t[2];
+        if (t[1] === "field source") fieldSource = text; else steadyTrace = text;
+        return;
+      }
       const m = c.match(/^(analysis time|steady start|averaging start|frames averaged) \((.*)\) \[(?:s|count)\]$/);
       if (!m) return;
       alias = m[2];
@@ -95,11 +113,16 @@ async function readZoneCase(project: Project, run: Run, caseId: string, dir: str
     });
   }
   const g = (v: number | null) => (v === null ? "?" : String(Number(v.toPrecision(4))));
-  const source = array !== variable ? `M-Star Time-Avg array at t = ${g(tSel)} s`
-    : nFrames !== null && nFrames > 1 ? `time-averaged over ${nFrames} frames, t = ${g(tAvg)} .. ${g(tSel)} s`
-    : tSel !== null ? `one frame at t = ${g(tSel)} s` : "";
+  // runs made before the summary named the source: the array name and the frame count tell
+  const sourceKind: FieldSource = /^M-Star/i.test(fieldSource) ? "mstar" : /^average of/i.test(fieldSource) ? "frames"
+    : /^one /i.test(fieldSource) ? "frame" : fieldSource ? ""
+    : array !== variable ? "mstar" : nFrames !== null && nFrames > 1 ? "frames" : tSel !== null ? "frame" : "";
+  const source = (sourceKind === "mstar" ? `M-Star Time-Avg array of the last frame (t = ${g(tSel)} s): the solver's average over its time steps`
+    : sourceKind === "frames" ? `average of ${nFrames ?? "?"} output frames, t = ${g(tAvg)} .. ${g(tSel)} s`
+    : sourceKind === "frame" ? `one instantaneous frame at t = ${g(tSel)} s` : fieldSource)
+    + (steadyTrace ? `\nsteady start from: ${steadyTrace}` : "");
   return { caseId, run, dir, variable, unit: unitOfVar(variable), alias: alias || variable, classes, globalMean, het: h,
-           tSel, tSteady, tAvg, nFrames, source };
+           tSel, tSteady, tAvg, nFrames, source, sourceKind, steadyTrace };
 }
 
 // Every (case, variable) of the project's finished zoner runs; the newest run wins per pair.

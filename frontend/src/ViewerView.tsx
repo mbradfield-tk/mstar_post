@@ -6,6 +6,8 @@ import { traceStreamlines, type Vec2 } from "./flow";
 import { clearLicCache, licNow, runLic } from "./lic";
 import { clearPlaneCache, fetchPlane, fieldOf, holdPlanes, isAbort, planeNow, type Plane } from "./plane";
 import SliceCanvas, { type Overlay, type Region, type RegionShape, type Tool } from "./SliceCanvas";
+import { useEvent, usePageVisible } from "./visible";
+import type { Snap } from "./capture";
 import Viewer3D, { CameraSync, clearViewerCaches, layerColor, prefetchMesh, type LineLayer, type MeshLayer } from "./Viewer3D";
 
 // The plots here (line profile, region and point time courses) are rarely opened: Plotly (1.4 MB
@@ -69,6 +71,60 @@ type ExtraRange = "shared" | RangeMode;
 type Extra = { key: number; id: string; array: string; comp: string; cmap: string; log: boolean;
                range: ExtraRange; manual: [number, number] };
 const MAX_EXTRAS = 6;
+// array name without its trailing unit: "Pressure (Pa)" -> "Pressure", "Volume Fraction (-)" -> "Volume Fraction"
+const bareName = (name: string) => name.replace(/\s*[([][^)\]]*[)\]]\s*$/, "") || name;
+
+// ---- movie frames
+const MOVIE_MAX: [number, number] = [3840, 2160];  // largest frame (pixels); bigger pictures are scaled down
+const MOVIE_GAP = 8;
+const MOVIE_FPS = [1, 2, 4, 5, 8, 10, 15, 24, 30];
+/** One picture of several panes in rows and columns as on screen (null = no pane there): the panes
+ *  of a row get the same height (aspect kept), each is centred in its cell; scaled down to MOVIE_MAX. */
+function tilePanes(grid: (HTMLCanvasElement | null)[][]): HTMLCanvasElement | null {
+  const rows = grid.filter((r) => r.some((c) => c));
+  if (!rows.length) return null;
+  const nc = Math.max(...rows.map((r) => r.length));
+  const rowH = rows.map((r) => Math.max(...r.map((c) => c?.height ?? 0)));
+  const wOf = (c: HTMLCanvasElement, h: number) => (c.width * h) / c.height;
+  const colW = Array.from({ length: nc }, (_, j) => Math.max(0, ...rows.map((r, i) => (r[j] ? wOf(r[j]!, rowH[i]) : 0))));
+  const cols = colW.map((w, j) => [w, j] as const).filter(([w]) => w > 0);
+  const W = cols.reduce((a, [w]) => a + w, 0) + MOVIE_GAP * (cols.length - 1);
+  const H = rowH.reduce((a, h) => a + h, 0) + MOVIE_GAP * (rows.length - 1);
+  const k = Math.min(1, MOVIE_MAX[0] / W, MOVIE_MAX[1] / H);
+  const out = document.createElement("canvas");
+  out.width = Math.round(W * k);
+  out.height = Math.round(H * k);
+  const ctx = out.getContext("2d")!;
+  ctx.fillStyle = "#fff";
+  ctx.fillRect(0, 0, out.width, out.height);
+  let y = 0;
+  rows.forEach((r, i) => {
+    let x = 0;
+    for (const [w, j] of cols) {
+      const c = r[j], cw = c ? wOf(c, rowH[i]) : 0;
+      if (c) ctx.drawImage(c, (x + (w - cw) / 2) * k, y * k, cw * k, rowH[i] * k);
+      x += w + MOVIE_GAP;
+    }
+    y += rowH[i] + MOVIE_GAP;
+  });
+  return out;
+}
+/** The picture fitted (centred, aspect kept) into a frame of the movie's size. */
+function movieFrame(src: HTMLCanvasElement, [w, h]: [number, number]): HTMLCanvasElement {
+  if (src.width === w && src.height === h) return src;
+  const out = document.createElement("canvas");
+  out.width = w;
+  out.height = h;
+  const ctx = out.getContext("2d")!;
+  ctx.fillStyle = "#fff";
+  ctx.fillRect(0, 0, w, h);
+  const k = Math.min(w / src.width, h / src.height);
+  ctx.drawImage(src, (w - src.width * k) / 2, (h - src.height * k) / 2, src.width * k, src.height * k);
+  return out;
+}
+const toJpeg = (cv: HTMLCanvasElement) => new Promise<Blob>((res, rej) =>
+  cv.toBlob((b) => (b ? res(b) : rej(new Error("a frame could not be encoded"))), "image/jpeg", 0.95));
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const nearest = (k: OutputKind, t: number) => {
   let best = 0;
   k.times.forEach((x, i) => { if (Math.abs(x - t) < Math.abs(k.times[best] - t)) best = i; });
@@ -198,6 +254,7 @@ function typedRegion(shape: RegionShape, axis: number, ua: number, va: number, p
 export default function ViewerView({ project, onRefresh, active = true }: { project: Project; onRefresh: () => Promise<unknown>; active?: boolean }) {
   const cases = project.cases.filter((c) => c.included);
   const solves = useSolves(project.id, active);
+  const onScreen = usePageVisible() && active;
   // first selected case is the reference: its outputs, times and 3D settings drive the view.
   // It starts on the most recently run case (newestCase), at once from the solver states the Cases
   // tab has read, else when the first reply is in (a few ms), unless the user picked meanwhile.
@@ -274,6 +331,9 @@ export default function ViewerView({ project, onRefresh, active = true }: { proj
   const lastAdvance = useRef(0);
   const [error, setError] = useState<string | null>(null);
   const [playing, setPlaying] = useState(false);
+  // MP4 recording in progress (see recordMovie): frames done / total and what is happening
+  const [movie, setMovie] = useState<{ done: number; total: number; text: string } | null>(null);
+  const recording = movie !== null;
   // superseded plane requests are given up, except in playback: its frames come back in the next loop
   const playingRef = useRef(playing);
   playingRef.current = playing;
@@ -517,7 +577,7 @@ export default function ViewerView({ project, onRefresh, active = true }: { proj
   const meanNotes = (p: Plane | null, withPlaneMean = true): string[] => {
     const out: string[] = [];
     if (p && withPlaneMean && Number.isFinite(p.mean)) out.push(`plane mean ${fmt(p.mean, 4)}`);
-    const g = p ? vmeans[fieldOf(p).meanKey] : undefined;
+    const g = p && !recording ? vmeans[fieldOf(p).meanKey] : undefined;  // movie frames: plane mean only
     if (g === "busy") out.push("global mean ...");
     else if (g && typeof g.mean === "number") out.push(`global mean ${fmt(g.mean, 4)} (${g.mask === "none" ? "whole grid" : "fluid"})`);
     return out;
@@ -584,7 +644,7 @@ export default function ViewerView({ project, onRefresh, active = true }: { proj
   // and the frame has been wanted for MEAN_WAIT.
   const planesIn = planesFor === urlsKey && xFor === extraKey && cpFor === cpKey;
   useEffect(() => {
-    if (playing || !planesIn) return;
+    if (playing || recording || !planesIn) return;
     const timer = setTimeout(() => {
       for (const k of meanKeys) {
         if (meanReq.current.has(k)) continue;
@@ -597,7 +657,7 @@ export default function ViewerView({ project, onRefresh, active = true }: { proj
       }
     }, Math.max(0, MEAN_WAIT - (performance.now() - meanSince.current)));
     return () => clearTimeout(timer);
-  }, [meanKeys.join("\n"), playing, gen, planesIn]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [meanKeys.join("\n"), playing, recording, gen, planesIn]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // in-plane vector planes for streamlines / LIC
   const vecOk = vecArrays.some((a) => a.name === flow.vec);
@@ -701,10 +761,12 @@ export default function ViewerView({ project, onRefresh, active = true }: { proj
   // all 3D meshes) and everything the next one shows has arrived (fetchAhead: also its extra views,
   // centre planes, vector planes and LIC), at most `fps` frames per second. So a frame appears
   // whole, with the LIC of its own vector plane; the frame after it is fetched meanwhile.
+  // It stands still while the Viewer is not on screen (another tab, the dashboard, a background
+  // browser tab) and goes on from the same frame when it is shown again.
   const busyTotal = Object.values(busy3d).reduce((a, b) => a + b, 0);
   const [ahead, setAhead] = useState("");  // key of the next frame whose assets have settled
   useEffect(() => {
-    if (!playing || !kind) return;
+    if (!playing || !kind || !onScreen) return;
     if (planesFor !== urlsKey || (layout !== "2d" && busyTotal > 0)) return;
     const n = kind.times.length;
     const next = (ti + 1) % n;
@@ -718,7 +780,7 @@ export default function ViewerView({ project, onRefresh, active = true }: { proj
     const wait = Math.max(0, 1000 / fps - (performance.now() - lastAdvance.current));
     const id = setTimeout(() => { lastAdvance.current = performance.now(); setFrame(next); }, wait);
     return () => clearTimeout(id);
-  }, [playing, planesFor, urlsKey, busyTotal, ti, kind, layout, fps, ahead, extraKey, cpKey, vecKey, showLic, flow.licScale, flow.licL, planeIn3d, gen]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [playing, onScreen, planesFor, urlsKey, busyTotal, ti, kind, layout, fps, ahead, extraKey, cpKey, vecKey, showLic, flow.licScale, flow.licL, planeIn3d, gen]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // The planes the colour range and the legend describe: the plane of each case, or its centre planes
   // when the plane itself is not shown (3D view without "plane"). Only planes of one field: while a
@@ -773,8 +835,10 @@ export default function ViewerView({ project, onRefresh, active = true }: { proj
     extraRanges.current.set(e.key, r);
     return r;
   };
+  // field label without the unit M-Star puts in the array name ("Pressure (Pa)" -> "Pressure"):
+  // legends, tables and axis titles give the unit on its own, from the plane or the inventory
   const labelOf = (name: string, c: string, ncomp: number) =>
-    `${name}${ncomp > 1 ? (c === "mag" ? " |mag|" : ` (${AXES[Number(c)] ?? c})`) : ""}`;
+    `${bareName(name)}${ncomp > 1 ? (c === "mag" ? " |mag|" : ` (${AXES[Number(c)] ?? c})`) : ""}`;
   // label of the field a plane holds (a component is only asked for vector fields)
   const planeLabel = (p: Plane) => { const f = fieldOf(p); return labelOf(f.array, f.comp, f.comp === "" ? 1 : 3); };
   // What a pane says while its plane is on the way. A plane of another field stays (dimmed) until
@@ -883,6 +947,113 @@ export default function ViewerView({ project, onRefresh, active = true }: { proj
     }, 300);
     return () => clearTimeout(timer);
   }, [frameShown, nextKey]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // ---- MP4 movies. The Viewer steps through the frames itself; a frame is taken when it is complete
+  // (as in playback: main, extra-view and centre planes, vector planes and their LIC, 3D surfaces of
+  // that time) and each pane has drawn it (its Snap waits for that). The picture of one pane, or of
+  // all panes as on screen, goes to the server as a JPEG while the next frame loads; the server pipes
+  // the frames into ffmpeg and the finished MP4 is downloaded. The view itself (camera, colours,
+  // range) is what the panes show: a fixed colour scale needs a manual range.
+  const snaps = useRef(new Map<string, Snap>());
+  const onCapture = useCallback((key: string, snap: Snap | null) => {
+    if (snap) snaps.current.set(key, snap); else snaps.current.delete(key);
+  }, []);
+  const [movieOpt, setMovieOpt] = useState({ target: "all", from: 0, to: -1, step: 1, fps: 5 });  // to -1 = last frame
+  const movieRun = useRef<{ stop: boolean } | null>(null);
+  const vecsIn = sel.every((id, i) => !vecUrls[i] || vecs[id]?.url === vecUrls[i]);
+  const licIn = !showLic || sel.every((id, i) => !vecUrls[i] || !!licOf(id));
+  const frameDone = !!kind && planesIn && t3 === t && vecsIn && licIn && (layout === "2d" || busyTotal === 0);
+  const frameState = useRef({ ti: -1, done: false });
+  frameState.current = { ti: tiF, done: frameDone };
+  // panes in rows (cases, then extra views) and columns (2D, 3D) as on screen
+  const paneRows = [...sel.map((id) => ({ key: `m:${id}`, label: id, has3d: !!invs[id] })),
+                    ...shownExtras.map((e) => ({ key: `x:${e.key}`, label: `${e.id} - ${labelOf(e.array, extraComp(e), extraArr(e)?.ncomp ?? 1)}`, has3d: !!invs[e.id] }))];
+  const paneCols = layout === "both" ? ["2d", "3d"] : [layout];
+  const paneList = paneRows.flatMap((r) => paneCols.filter((c) => c === "2d" || r.has3d)
+    .map((c) => ({ key: `${r.key}:${c}`, label: `${r.label} (${c.toUpperCase()})` })));
+  const movieFrames = (): number[] => {
+    if (!kind) return [];
+    const last = kind.times.length - 1, a = Math.min(movieOpt.from, last), b = movieOpt.to < 0 ? last : Math.min(movieOpt.to, last);
+    const out: number[] = [];
+    for (let i = Math.min(a, b); i <= Math.max(a, b); i += Math.max(1, movieOpt.step)) out.push(i);
+    return a <= b ? out : out.reverse();
+  };
+  const picture = async (target: string): Promise<HTMLCanvasElement | null> => {
+    const take = (key: string) => snaps.current.get(key)?.() ?? Promise.resolve(null);
+    if (target !== "all") return take(target);
+    // the 2D pictures first: the 3D view of a row is rendered at their height (at most MOVIE_MAX[1])
+    const flat = await Promise.all(paneRows.map((r) => (paneCols.includes("2d") ? take(`${r.key}:2d`) : Promise.resolve(null))));
+    const grid = await Promise.all(paneRows.map(async (r, i) => {
+      const h = Math.min(MOVIE_MAX[1], flat[i]?.height ?? 1080);
+      return Promise.all(paneCols.map((c) => (c === "2d" ? flat[i] : snaps.current.get(`${r.key}:3d`)?.({ height: h }) ?? null)));
+    }));
+    return tilePanes(grid);
+  };
+  const waitFrame = async (i: number, run: { stop: boolean }) => {
+    const t0 = performance.now();
+    for (let ok = 0; ok < 3;) {  // complete in three checks in a row: the panes' effects have run
+      if (run.stop) return;
+      if (performance.now() - t0 > 180000) throw new Error(`time step ${i + 1} did not load within 3 minutes`);
+      await sleep(60);
+      const f = frameState.current;
+      ok = f.ti === i && f.done ? ok + 1 : 0;
+    }
+  };
+  const recordMovie = async (target: string) => {
+    const frames = movieFrames();
+    if (!kind || recording || !frames.length) return;
+    const times = kind.times, what = target === "all" ? "all" : paneList.find((p) => p.key === target)?.label ?? target;
+    const name = `${project.name}_${what}_${kindName}_${labelOf(array, comp, arr?.ncomp ?? 1)}_t${fmt(times[frames[0]])}-${fmt(times[frames[frames.length - 1]])}`;
+    const run = { stop: false };
+    movieRun.current = run;
+    setPlaying(false);
+    setError(null);
+    setNote(null);
+    setMovie({ done: 0, total: frames.length, text: "starting..." });
+    let id: string | null = null;
+    try {
+      id = (await api.movieStart(movieOpt.fps, name)).id;
+      const mid = id;
+      let size: [number, number] | null = null;
+      let sent: Promise<unknown> = Promise.resolve();
+      for (const [n, i] of frames.entries()) {
+        setFrame(i);
+        await waitFrame(i, run);
+        if (run.stop) break;
+        const pic = await picture(target);
+        if (!pic) throw new Error("nothing to record: the pane shows no data (or is hidden)");
+        size ??= [pic.width + (pic.width % 2), pic.height + (pic.height % 2)];
+        const jpeg = await toJpeg(movieFrame(pic, size));
+        const prev = sent;
+        sent = prev.then(() => api.movieFrame(mid, n, jpeg));  // in order; one upload runs while the next frame loads
+        await prev;
+        setMovie({ done: n + 1, total: frames.length, text: `t = ${fmt(times[i])} s` });
+      }
+      await sent;
+      if (run.stop) return;
+      setMovie({ done: frames.length, total: frames.length, text: "encoding..." });
+      const r = await api.movieFinish(mid);
+      id = null;  // finished: the server removes it once downloaded
+      const a = document.createElement("a");
+      a.href = api.movieFileUrl(mid);
+      a.download = "";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setNote(`Movie saved: ${r.frames} frames at ${movieOpt.fps} fps, ${(r.bytes / 1048576).toFixed(1)} MB.`);
+    } catch (e) {
+      if (!run.stop) setError(`movie: ${(e as Error).message}`);
+    } finally {
+      if (id) api.movieCancel(id).catch(() => undefined);
+      if (movieRun.current === run) movieRun.current = null;
+      setMovie(null);
+    }
+  };
+  const cancelMovie = () => { if (movieRun.current) movieRun.current.stop = true; };
+  const onMovie = useEvent((key: string) => { if (!recording) recordMovie(key); });
+  useEffect(() => () => cancelMovie(), []);
+  // a recording stops when the Viewer is left (the panes would not draw)
+  useEffect(() => { if (!onScreen) cancelMovie(); }, [onScreen]);
   const lines3dBy: Record<string, LineLayer[]> = useMemo(() => Object.fromEntries(Object.entries(lines3d)
     .map(([id, ls]) => [id, ls.map((l) => ({ ...l, range }))])), [lines3dKey, range]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -1033,7 +1204,7 @@ export default function ViewerView({ project, onRefresh, active = true }: { proj
   const rows = n + shownExtras.length;
   const both = layout === "both";
   const paneH = rows === 1 ? (both ? 480 : 620) : rows === 2 ? (both ? 400 : 440) : 330;
-  const fieldLabel = `${array}${arr && arr.ncomp > 1 ? (comp === "mag" ? " |mag|" : ` (${AXES[Number(comp)] ?? comp})`) : ""}`;
+  const fieldLabel = labelOf(array, comp, arr?.ncomp ?? 1);
   // the legend of a pane describes what it draws: the plane of the case, else its centre planes
   // (no plane mean for those), else (nothing drawn yet) the selected field
   const legendFor = (id: string) => {
@@ -1090,15 +1261,15 @@ export default function ViewerView({ project, onRefresh, active = true }: { proj
             </select></label>
             {kind && (
               <>
-                <SliderNum label={`Time [s] (${ti + 1}/${kind.times.length})`} min={0} max={kind.times.length - 1} step={1}
+                <SliderNum label={`Time [s] (${ti + 1}/${kind.times.length})`} min={0} max={kind.times.length - 1} step={1} disabled={recording}
                            value={ti} onChange={(v) => setFrame(v, SLIDER_WAIT)} num={kind.times[Math.min(ti, kind.times.length - 1)]}
                            numMin={kind.times[0]} numMax={kind.times[kind.times.length - 1]}
                            onNum={(v) => setFrame(nearest(kind, v))} title="time [s]; snaps to the nearest output time" />
                 <div className="row">
-                  <button onClick={() => setFrame(Math.max(0, ti - 1))}>&lt;</button>
-                  <button onClick={() => setPlaying(!playing)}>{playing ? "Pause" : "Play"}</button>
-                  <button onClick={() => setFrame(Math.min(kind.times.length - 1, ti + 1))}>&gt;</button>
-                  <button onClick={() => setFrame(kind.times.length - 1)}>Last</button>
+                  <button onClick={() => setFrame(Math.max(0, ti - 1))} disabled={recording}>&lt;</button>
+                  <button onClick={() => setPlaying(!playing)} disabled={recording}>{playing ? "Pause" : "Play"}</button>
+                  <button onClick={() => setFrame(Math.min(kind.times.length - 1, ti + 1))} disabled={recording}>&gt;</button>
+                  <button onClick={() => setFrame(kind.times.length - 1)} disabled={recording}>Last</button>
                   <select value={fps} title="playback speed; a frame waits for its planes and 3D surfaces, so large surfaces play slower"
                           onChange={(e) => setFps(Number(e.target.value))}>
                     {[1, 2, 4, 8, 15].map((f) => <option key={f} value={f}>{f} fps</option>)}</select>
@@ -1131,8 +1302,8 @@ export default function ViewerView({ project, onRefresh, active = true }: { proj
                   <option value="manual">manual (locked)</option></select></label>
                 {rangeMode === "manual" && (
                   <div className="row">
-                    <input type="number" step="any" value={manual[0]} onChange={(e) => setManual([Number(e.target.value), manual[1]])} />
-                    <input type="number" step="any" value={manual[1]} onChange={(e) => setManual([manual[0], Number(e.target.value)])} />
+                    <NumBox value={manual[0]} title="min" onCommit={(v) => setManual([v, manual[1]])} />
+                    <NumBox value={manual[1]} title="max" onCommit={(v) => setManual([manual[0], v])} />
                   </div>
                 )}
                 <label><input type="checkbox" checked={log} onChange={(e) => setLog(e.target.checked)} /> log scale</label>
@@ -1147,6 +1318,50 @@ export default function ViewerView({ project, onRefresh, active = true }: { proj
                   <option value="point">point probe (pick x, y, z)</option></select></label>
               </>
             )}
+          </Section>
+        )}
+        {kind && (
+          <Section id="movie" title="Movie (MP4)" defaultOpen={false}>
+            <label title="what each frame shows (the MP4 button of a pane records that pane)">Record <select
+                value={movieOpt.target === "all" || paneList.some((x) => x.key === movieOpt.target) ? movieOpt.target : "all"}
+                disabled={recording} onChange={(e) => setMovieOpt({ ...movieOpt, target: e.target.value })}>
+              <option value="all">all panes, as on screen</option>
+              {paneList.map((x) => <option key={x.key} value={x.key}>{x.label}</option>)}</select></label>
+            <div className="row">
+              <label>From <select value={Math.min(movieOpt.from, kind.times.length - 1)} disabled={recording}
+                                  onChange={(e) => setMovieOpt({ ...movieOpt, from: Number(e.target.value) })}>
+                {kind.times.map((tt, i) => <option key={i} value={i}>{fmt(tt)} s</option>)}</select></label>
+              <label>to <select value={movieOpt.to < 0 ? kind.times.length - 1 : Math.min(movieOpt.to, kind.times.length - 1)}
+                                disabled={recording}
+                                onChange={(e) => {
+                                  const v = Number(e.target.value);
+                                  setMovieOpt({ ...movieOpt, to: v === kind.times.length - 1 ? -1 : v });
+                                }}>
+                {kind.times.map((tt, i) => <option key={i} value={i}>{fmt(tt)} s</option>)}</select></label>
+            </div>
+            <div className="row">
+              <label title="use every n-th time step">every <input type="number" min={1} step={1} style={{ width: "4em" }}
+                value={movieOpt.step} disabled={recording}
+                onChange={(e) => setMovieOpt({ ...movieOpt, step: Math.max(1, Math.round(Number(e.target.value)) || 1) })} /> step</label>
+              <label>at <select value={movieOpt.fps} disabled={recording}
+                                onChange={(e) => setMovieOpt({ ...movieOpt, fps: Number(e.target.value) })}>
+                {MOVIE_FPS.map((f) => <option key={f} value={f}>{f} fps</option>)}</select></label>
+            </div>
+            {(() => {
+              const nf = movieFrames().length;
+              return <div className="small muted">{nf} frame{nf === 1 ? "" : "s"}, {fmt(nf / movieOpt.fps, 3)} s of video</div>;
+            })()}
+            {movie ? (
+              <div className="row">
+                <span className="grow small" role="status">Recording frame {Math.min(movie.done + 1, movie.total)} of {movie.total}: {movie.text}</span>
+                <button onClick={cancelMovie}>Cancel</button>
+              </div>
+            ) : (
+              <button className="primary" onClick={() => recordMovie(movieOpt.target)} disabled={!movieFrames().length}
+                      title="steps through the time steps; every frame waits until its planes and 3D surfaces are drawn">Record MP4</button>
+            )}
+            <div className="small muted">The panes are recorded as they are set now (camera, colours, plane). With an automatic
+              range the colour scale follows each frame: choose a manual range for a fixed scale. Keep this tab in front while recording.</div>
           </Section>
         )}
         {kind && (
@@ -1292,10 +1507,8 @@ export default function ViewerView({ project, onRefresh, active = true }: { proj
                   </div>
                   {e.range === "manual" && (
                     <div className="row small">
-                      <input type="number" step="any" className="short" value={e.manual[0]} title="min"
-                             onChange={(ev) => setExtra(e.key, { manual: [Number(ev.target.value), e.manual[1]] })} />
-                      <input type="number" step="any" className="short" value={e.manual[1]} title="max"
-                             onChange={(ev) => setExtra(e.key, { manual: [e.manual[0], Number(ev.target.value)] })} />
+                      <NumBox className="short" value={e.manual[0]} title="min" onCommit={(v) => setExtra(e.key, { manual: [v, e.manual[1]] })} />
+                      <NumBox className="short" value={e.manual[1]} title="max" onCommit={(v) => setExtra(e.key, { manual: [e.manual[0], v] })} />
                     </div>
                   )}
                 </div>
@@ -1313,16 +1526,13 @@ export default function ViewerView({ project, onRefresh, active = true }: { proj
                   onChange={(e) => setCp({ ...cp, on: e.target.checked })} /> center planes (all 3 axes)</label>
                 {cp.on && (
                   <div className="cp-grid small">
-                    <span>x [m]</span><input type="number" step="any" value={cp.cx}
-                                            onChange={(e) => setCp({ ...cp, cx: Number(e.target.value) })} />
-                    <span>z [m]</span><input type="number" step="any" value={cp.cz}
-                                            onChange={(e) => setCp({ ...cp, cz: Number(e.target.value) })} />
+                    <span>x [m]</span><NumBox value={cp.cx} onCommit={(v) => setCp({ ...cp, cx: v })} />
+                    <span>z [m]</span><NumBox value={cp.cz} onCommit={(v) => setCp({ ...cp, cz: v })} />
                     <span>y [m]</span>
                     <span><label><input type="checkbox" checked={cp.yAuto}
                       onChange={(e) => setCp({ ...cp, yAuto: e.target.checked })} /> fluid center</label>
                       {cp.yAuto ? <span className="muted"> {fmt(fluidC[ref]?.[1])}</span>
-                        : <input type="number" step="any" value={cp.cy}
-                                 onChange={(e) => setCp({ ...cp, cy: Number(e.target.value) })} />}</span>
+                        : <NumBox value={cp.cy} onCommit={(v) => setCp({ ...cp, cy: v })} />}</span>
                   </div>
                 )}
               </>
@@ -1363,8 +1573,8 @@ export default function ViewerView({ project, onRefresh, active = true }: { proj
                   <>
                     <select value={iso.array} onChange={(e) => setIso({ ...iso, array: e.target.value })}>
                       {volKind.arrays.map((a) => <option key={a.name}>{a.name}</option>)}</select>
-                    <input type="number" step="any" value={iso.level}
-                           onChange={(e) => setIso({ ...iso, level: Number(e.target.value) })} />
+                    <NumBox value={iso.level} title="isosurface level: applied with Enter or when the box is left"
+                            onCommit={(v) => setIso({ ...iso, level: v })} />
                   </>
                 )}
               </>
@@ -1394,7 +1604,8 @@ export default function ViewerView({ project, onRefresh, active = true }: { proj
                                    onPoint={cb.onPoint}
                                    marker={markerFor(planes[id] ?? null)}
                                    background={bg} smooth={smooth}
-                                   exportName={`${id}_${kindName}_t${fmt(t)}`} />
+                                   exportName={`${id}_${kindName}_t${fmt(t)}`}
+                                   captureKey={`m:${id}:2d`} onCapture={onCapture} onMovie={onMovie} movieBusy={recording} />
                     )}
                     {layout !== "2d" && invs[id] && (
                       <Viewer3D layers={layersBy[id] ?? NO_LAYERS} plane={planeIn3d ? planes[id] ?? null : null}
@@ -1404,7 +1615,8 @@ export default function ViewerView({ project, onRefresh, active = true }: { proj
                                 extraPlanes={cp.on ? cpShown[id] : undefined}
                                 exportName={`${id}_3d_t${fmt(t)}`}
                                 onLoading={onLoading3d} loadKey={id} reload={gen}
-                                sync={syncCams && rows > 1 ? camSync : undefined} />
+                                sync={syncCams && rows > 1 ? camSync : undefined}
+                                captureKey={`m:${id}:3d`} onCapture={onCapture} onMovie={onMovie} movieBusy={recording} />
                     )}
                   </div>
                 </div>
@@ -1430,16 +1642,18 @@ export default function ViewerView({ project, onRefresh, active = true }: { proj
                                    regionShape={regionShape} onRegionDrag={cb.onRegionDrag}
                                    onPoint={cb.onPoint}
                                    marker={markerFor(p)}
-                                   background={bg} smooth={smooth} exportName={`${e.id}_${e.array}_t${fmt(t)}`} />
+                                   background={bg} smooth={smooth} exportName={`${e.id}_${bareName(e.array)}_t${fmt(t)}`}
+                                   captureKey={`x:${e.key}:2d`} onCapture={onCapture} onMovie={onMovie} movieBusy={recording} />
                     )}
                     {layout !== "2d" && invs[e.id] && (
                       <Viewer3D layers={layersBy[e.id] ?? NO_LAYERS} plane={planeIn3d ? p : null}
                                 cmap={e.cmap} range={r} log={e.log} height={paneH} background={bg} smooth={smooth}
                                 loading={ld.text} stale={ld.stale} loadingLate={ld.late}
                                 legend={lg} overlay={overlayOf(e.id)}
-                                exportName={`${e.id}_${e.array}_3d_t${fmt(t)}`}
+                                exportName={`${e.id}_${bareName(e.array)}_3d_t${fmt(t)}`}
                                 onLoading={onLoading3d} loadKey={`x${e.key}`} reload={gen}
-                                sync={syncCams ? camSync : undefined} />
+                                sync={syncCams ? camSync : undefined}
+                                captureKey={`x:${e.key}:3d`} onCapture={onCapture} onMovie={onMovie} movieBusy={recording} />
                     )}
                   </div>
                 </div>
@@ -1471,11 +1685,30 @@ export default function ViewerView({ project, onRefresh, active = true }: { proj
   );
 }
 
+// Number box that applies its value on Enter or when it is left (Escape = back to the applied value):
+// typing does not ask for a plane or an isosurface per keystroke, and a half-typed number ("", "-")
+// is never applied as 0.
+function NumBox({ value, onCommit, className, title }: {
+  value: number; onCommit: (v: number) => void; className?: string; title?: string;
+}) {
+  const [draft, setDraft] = useState<string | null>(null);
+  const commit = () => {
+    if (draft === null) return;
+    const v = Number(draft);
+    setDraft(null);
+    if (draft.trim() !== "" && Number.isFinite(v) && v !== value) onCommit(v);
+  };
+  return <input type="number" step="any" className={className} title={title} value={draft ?? String(value)}
+                onChange={(e) => setDraft(e.target.value)} onBlur={commit}
+                onKeyDown={(e) => { if (e.key === "Enter") commit(); if (e.key === "Escape") setDraft(null); }} />;
+}
+
 // Slider with a numeric box; the box commits on Enter or blur, clamped to its range.
 // num/onNum let the box show a different quantity than the slider (e.g. time for a frame index).
-function SliderNum({ label, min, max, step, value, onChange, num, numMin, numMax, onNum, title, inline }: {
+function SliderNum({ label, min, max, step, value, onChange, num, numMin, numMax, onNum, title, inline, disabled }: {
   label?: string; min: number; max: number; step: number; value: number; onChange: (v: number) => void;
   num?: number; numMin?: number; numMax?: number; onNum?: (v: number) => void; title?: string; inline?: boolean;
+  disabled?: boolean;
 }) {
   const shownNum = num ?? value;
   const [draft, setDraft] = useState<string | null>(null);
@@ -1489,9 +1722,9 @@ function SliderNum({ label, min, max, step, value, onChange, num, numMin, numMax
   };
   const body = (
     <span className={`slider-num${inline ? " inline" : ""}`} title={title}>
-      <input type="range" min={min} max={max} step={step} value={value}
+      <input type="range" min={min} max={max} step={step} value={value} disabled={disabled}
              onChange={(e) => onChange(Number(e.target.value))} />
-      <input type="number" step="any" value={draft ?? String(Number(shownNum.toPrecision(6)))}
+      <input type="number" step="any" value={draft ?? String(Number(shownNum.toPrecision(6)))} disabled={disabled}
              onChange={(e) => setDraft(e.target.value)} onBlur={commit}
              onKeyDown={(e) => { if (e.key === "Enter") commit(); if (e.key === "Escape") setDraft(null); }} />
     </span>

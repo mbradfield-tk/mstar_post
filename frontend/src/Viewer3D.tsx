@@ -6,6 +6,7 @@ import ColorLegend, { drawLegend, savePng, type LegendInfo } from "./ColorLegend
 import { cmapLut, colorize, hexRgb, luminance, shadeLic, upsample } from "./cmap";
 import { isAbort, LoadCache, type Plane } from "./plane";
 import { PaneLoading, sameProps, type Overlay } from "./SliceCanvas";
+import { settle, useCapture, usePending, type CaptureProps } from "./capture";
 
 export type MeshLayer = {
   key: string;      // stable id (url changes reload the geometry)
@@ -219,11 +220,13 @@ function styleMesh(m: THREE.Mesh, l: MeshLayer): void {
 }
 
 // Interactive 3D scene in metres: STL/surface layers, streamlines and one
+const MOVIE_H = 1080;  // height of a 3D movie frame recorded on its own (pixels)
+
 // textured plane (optionally LIC-shaded), with an in-view legend. Drawn on demand.
 function Viewer3D({ layers, plane, cmap, range, log, height = 560, sync, lines = NO_LINES,
                     background = "#f4f6f9", legend, overlay, exportName = "view3d",
                     extraPlanes = NO_PLANES, smooth = false, onLoading, loadKey, reload = 0,
-                    loading: planeLoading = "", stale = false, loadingLate = false }: {
+                    loading: planeLoading = "", stale = false, loadingLate = false, ...cap }: CaptureProps & {
   loading?: string;       // note while the wanted planes are on the way (see SliceCanvas)
   stale?: boolean;        // the planes drawn are of another field than the wanted one: dimmed
   loadingLate?: boolean;
@@ -255,6 +258,9 @@ function Viewer3D({ layers, plane, cmap, range, log, height = 560, sync, lines =
     seen: Set<string>;    // layer keys / plane kinds already fitted once
   } | null>(null);
   const [loading, setLoading] = useState(0);
+  const loadingRef = useRef(0);
+  loadingRef.current = loading;
+  const { pending, track } = usePending();  // plane textures and line colours still being made
   const onLoadingRef = useRef(onLoading);
   onLoadingRef.current = onLoading;
   const loadKeyRef = useRef(loadKey);
@@ -435,7 +441,7 @@ function Viewer3D({ layers, plane, cmap, range, log, height = 560, sync, lines =
     for (const l of lines) {
       const s = t.lines.get(l.key);
       if (s && s.url === l.url && s.reload === reload) {
-        if (s.sig !== sigOf(l)) { s.sig = sigOf(l); colorLines(s.obj, s.data, l).then(() => three.current?.invalidate()); }
+        if (s.sig !== sigOf(l)) { s.sig = sigOf(l); const done = track(); colorLines(s.obj, s.data, l).then(() => three.current?.invalidate()).finally(done); }
         continue;
       }
       setLoading((n) => n + 1);
@@ -452,7 +458,7 @@ function Viewer3D({ layers, plane, cmap, range, log, height = 560, sync, lines =
         const slot: LineSlot = { obj, url: l.url, reload, data: d, sig: sigOf(cur) };
         t.lines.set(l.key, slot);
         const now = wantLines.current.get(l.key)!;  // the coloring may have changed while it loaded
-        if (sigOf(now) !== slot.sig) { slot.sig = sigOf(now); colorLines(obj, d, now).then(() => t.invalidate()); }
+        if (sigOf(now) !== slot.sig) { slot.sig = sigOf(now); const done = track(); colorLines(obj, d, now).then(() => t.invalidate()).finally(done); }
         t.invalidate();
       }).catch((e) => setLineErr(`streamlines: ${e.message ?? e}`))
         .finally(() => setLoading((n) => n - 1));
@@ -522,6 +528,7 @@ function Viewer3D({ layers, plane, cmap, range, log, height = 560, sync, lines =
       return;
     }
     let live = true;
+    const done = track();
     const lic = overlay?.lic && overlay.lic.length === plane.w * plane.h * overlay.licScale ** 2
       ? overlay.lic : null;
     cmapLut(cmap).then((lut) => {
@@ -539,8 +546,8 @@ function Viewer3D({ layers, plane, cmap, range, log, height = 560, sync, lines =
       t.plane.visible = true;
       if (!t.userMoved && !t.seen.has("plane")) { t.seen.add("plane"); fit(ISO); }
       t.invalidate();
-    });
-    return () => { live = false; };
+    }).finally(done);
+    return () => { live = false; done(); };
   }, [plane, cmap, range[0], range[1], log, overlay?.lic, overlay?.licMode, overlay?.licScale, background, smooth]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // additional planes (e.g. the three center planes), colored like the main plane; quads are reused
@@ -552,6 +559,7 @@ function Viewer3D({ layers, plane, cmap, range, log, height = 560, sync, lines =
     };
     if (!extraPlanes.length) { trim(0); return; }
     let live = true;
+    const done = track();
     cmapLut(cmap).then((lut) => {
       if (!live || three.current !== t) return;
       extraPlanes.forEach((p, i) => {
@@ -563,8 +571,8 @@ function Viewer3D({ layers, plane, cmap, range, log, height = 560, sync, lines =
       trim(extraPlanes.length);
       if (!t.userMoved && !t.seen.has("extra")) { t.seen.add("extra"); fit(ISO); }
       t.invalidate();
-    });
-    return () => { live = false; };
+    }).finally(done);
+    return () => { live = false; done(); };
   }, [extraPlanes, cmap, range[0], range[1], log, background, smooth]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const ISO: [number, number, number] = [1 / Math.sqrt(3), 1 / Math.sqrt(3), 1 / Math.sqrt(3)];
@@ -666,9 +674,15 @@ function Viewer3D({ layers, plane, cmap, range, log, height = 560, sync, lines =
 
   const showLegend = !!legend && (!!plane || extraPlanes.length > 0 || lines.some((l) => !l.color));
 
-  async function snapshot() {
+  // the picture with title and legend (PNG and movie frames); height: render at a higher pixel
+  // ratio (at most 4) for a picture about that tall
+  async function compose(height?: number): Promise<HTMLCanvasElement | null> {
     const t = three.current;
-    if (!t) return;
+    if (!t || !t.renderer.domElement.width) return null;
+    const lut = showLegend ? await cmapLut(cmap) : null;
+    const ratio = t.renderer.getPixelRatio(), cssH = t.renderer.domElement.height / ratio;
+    const want = height ? Math.min(4, Math.max(ratio, height / cssH)) : ratio;
+    if (want !== ratio) t.renderer.setPixelRatio(want);
     t.draw();
     const src = t.renderer.domElement;
     const k = src.height / 500;
@@ -685,12 +699,20 @@ function Viewer3D({ layers, plane, cmap, range, log, height = 560, sync, lines =
     ctx.font = `600 ${Math.round(15 * k)}px system-ui, sans-serif`;
     ctx.textBaseline = "top";
     ctx.fillText(exportName + (plane?.time != null ? `   t = ${plane.time.toPrecision(4)} s` : ""), 10 * k, 8 * k);
-    if (showLegend) {
-      drawLegend(ctx, { x: src.width + 10 * k, y: 30 * k, w: legW - 20 * k, h: src.height - 60 * k },
-                 await cmapLut(cmap), range, log, legend!, ink);
-    }
-    savePng(out, exportName);
+    if (lut) drawLegend(ctx, { x: src.width + 10 * k, y: 30 * k, w: legW - 20 * k, h: src.height - 60 * k },
+                        lut, range, log, legend!, ink);
+    if (want !== ratio) { t.renderer.setPixelRatio(ratio); t.invalidate(); }
+    return out;
   }
+  async function snapshot() {
+    const out = await compose();
+    if (out) savePng(out, exportName);
+  }
+  // a movie frame: once every mesh, streamline, plane texture and line colour of it is in
+  useCapture(cap, async (opt) => {
+    await settle(() => loadingRef.current === 0 && pending.current === 0);
+    return compose(opt?.height ?? MOVIE_H);
+  });
 
   const dark = luminance(background) < 0.5;
   const tips = { rotate: "left-drag rotates, right-drag pans", pan: "left-drag pans (use Plane view to move along the slice), right-drag rotates",
@@ -713,6 +735,9 @@ function Viewer3D({ layers, plane, cmap, range, log, height = 560, sync, lines =
         <button onClick={() => view(ISO)}
                 title="isometric: equal angles to x, y and z, y up">Iso</button>
         <button onClick={snapshot} title="PNG with legend">PNG</button>
+        {cap.onMovie && cap.captureKey && (
+          <button onClick={() => cap.onMovie!(cap.captureKey!)} disabled={cap.movieBusy}
+                  title="MP4 movie of this view over the time steps set under Movie (camera as it is now)">MP4</button>)}
         {loading > 0 && <span className="muted">loading {loading}...</span>}
         {(meshErr || lineErr) && <span className="error">{[meshErr, lineErr].filter(Boolean).join("; ")}</span>}
       </div>

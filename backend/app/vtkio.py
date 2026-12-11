@@ -11,7 +11,7 @@ import os
 import re
 import threading
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from functools import lru_cache
@@ -303,6 +303,18 @@ def volume_array(path: Path, name: str):
     return _single_array(path, name)
 
 
+class Incomplete(ValueError):
+    """The file is not written out yet (the frame a running solve is writing) or cut short."""
+
+
+def _closed(path: Path) -> bool:
+    """Whether an XML VTK file ends with its closing tag, which is written last."""
+    with open(path, "rb") as fh:
+        fh.seek(0, os.SEEK_END)
+        fh.seek(max(0, fh.tell() - 256))
+        return b"</VTKFile>" in fh.read()
+
+
 def _single_array(path: Path, name: str) -> np.ndarray:
     h = _single_header(path)
     a = find_array(h, name)
@@ -312,8 +324,16 @@ def _single_array(path: Path, name: str) -> np.ndarray:
             and a["type"] in _DTYPES:
         dt = np.dtype(_DTYPES[a["type"]])
         off = h["data_start"] + a["offset"] + h["header_bytes"]
-        if off + int(np.prod(shape)) * dt.itemsize <= h["size"]:
-            return np.memmap(path, dtype=dt, mode="r", offset=off, shape=shape)
+        if off + int(np.prod(shape)) * dt.itemsize > h["size"]:
+            # never the VTK reader here: it hands back the array with the unread part uninitialised
+            raise Incomplete(f"{path.name} is not complete ('{name}' is not written out yet): "
+                             "the solver is still writing this time step, try it again in a moment")
+        return np.memmap(path, dtype=dt, mode="r", offset=off, shape=shape)
+    # another encoding (compressed, base64, inline): read by VTK, which reports a short file only
+    # on stderr. "header_bytes" = an XML file (not a legacy .vtk).
+    if "header_bytes" in h and not _closed(path):
+        raise Incomplete(f"{path.name} is not complete (no closing </VTKFile> yet): "
+                         "the solver is still writing this time step, try it again in a moment")
     return _read_full(str(path), name, a["assoc"]).reshape(shape)
 
 
@@ -617,10 +637,19 @@ def _in_polygon(u: np.ndarray, v: np.ndarray, poly: list[list[float]]) -> np.nda
 def region_series(paths: list[Path], name: str, comp: str, axis: int | None, pos: float | None,
                   poly: list[list[float]], mask: bool = True, smooth: bool = False) -> list[dict]:
     """Statistics of the plane cells whose centres lie inside poly ([[u, v], ...] in the plane's
-    in-plane axes) for each file: {time, mean, std, min, max, n (fluid cells), n_region}."""
+    in-plane axes) for each file: {time, mean, std, min, max, n (fluid cells), n_region}.
+    Of several files, one that is still being written gives a blank row (incomplete: True)."""
     out, inside = [], None
     for p in paths:
-        pl = extract_plane(p, name, comp, axis, pos, mask, smooth)
+        try:
+            pl = extract_plane(p, name, comp, axis, pos, mask, smooth)
+        except Incomplete:
+            if len(paths) == 1:
+                raise
+            h = header(p)  # a series leaves the frame that is still being written blank
+            out.append({"time": h["time"], "n": 0, "n_region": 0, "mean": None, "std": None, "min": None,
+                        "max": None, "unit": find_array(h, name)["unit"], "incomplete": True})
+            continue
         d = pl["data"]
         if inside is None or inside.shape != d.shape:
             uu, vv = np.meshgrid(pl["u0"] + np.arange(d.shape[1]) * pl["du"], pl["v0"] + np.arange(d.shape[0]) * pl["dv"])
@@ -834,39 +863,67 @@ def surface_stl(path: Path, max_tris: int = 400_000, fmt: str = "stl") -> Path:
     return out
 
 
+# Surfaces converted ahead of time, one at a time. What waits is bounded: a request replaces the
+# conversions still waiting for the same output folder (another time, another detail level) and
+# goes first, a request counts at most WARM_FRAMES time steps (each with the files of its blocks),
+# and at most _WARM_MAX conversions wait at all (the oldest requests are dropped).
+WARM_FRAMES = 40
+WARM_BLOCKS = 16
+_WARM_MAX = WARM_FRAMES * WARM_BLOCKS
 _warm_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mesh-warm")
-_warm_pending: set[str] = set()
+_warm_queue: deque = deque()  # (output folder, path, max_tris, fmt), the next one first
+_warm_running = False
 _warm_lock = threading.Lock()
 
 
-def warm_surfaces(paths: list[Path], max_tris: int, fmt: str = "mesh") -> int:
-    """Convert surfaces in the background (one at a time) so stepping through time is
-    served from the disk cache; returns the number newly queued."""
-    queued = 0
-    for p in paths:
-        key = f"{p}|{max_tris}|{fmt}"
+def _warm_drain() -> None:
+    global _warm_running
+    while True:
         with _warm_lock:
-            if key in _warm_pending:
-                continue
-            try:
-                st = p.stat()
-            except OSError:
-                continue
-            if _cache_path("surf", str(p), st.st_mtime_ns, max_tris, ext=_WRITERS[fmt][1]).is_file():
-                continue
-            _warm_pending.add(key)
+            if not _warm_queue:
+                _warm_running = False
+                return
+            _, p, max_tris, fmt = _warm_queue.popleft()
+        try:
+            surface_stl(p, max_tris, fmt)
+        except Exception:
+            pass
 
-        def run(p=p, key=key):
-            try:
-                surface_stl(p, max_tris, fmt)
-            except Exception:
-                pass
-            finally:
-                with _warm_lock:
-                    _warm_pending.discard(key)
-        _warm_pool.submit(run)
-        queued += 1
-    return queued
+
+def warm_surfaces(paths: list[Path], max_tris: int, fmt: str = "mesh") -> int:
+    """Convert surfaces in the background (one at a time, in the order given) so stepping
+    through time is served from the disk cache; returns the number newly queued."""
+    global _warm_running
+    frames: dict[str, int] = {}  # file name (the same in every block folder) -> files taken
+    items, folders = [], set()
+    for p in paths:
+        n = frames.get(p.name, 0)
+        if n >= WARM_BLOCKS or (not n and len(frames) >= WARM_FRAMES):
+            continue
+        frames[p.name] = n + 1
+        folder = str(p.parent.parent if _BLOCK_DIR.match(p.parent.name) else p.parent)
+        folders.add(folder)
+        try:
+            st = p.stat()
+        except OSError:
+            continue
+        if _cache_path("surf", str(p), st.st_mtime_ns, max_tris, ext=_WRITERS[fmt][1]).is_file():
+            continue
+        items.append((folder, p, max_tris, fmt))
+    with _warm_lock:
+        rest = [it for it in _warm_queue if it[0] not in folders]
+        _warm_queue.clear()
+        _warm_queue.extend((items + rest)[:_WARM_MAX])
+        if _warm_queue and not _warm_running:
+            _warm_running = True
+            _warm_pool.submit(_warm_drain)
+    return len(items)
+
+
+def stop_warming() -> None:
+    """Forget the conversions that wait (the service stops: only the one under way is finished)."""
+    with _warm_lock:
+        _warm_queue.clear()
 
 
 def isosurface_stl(path: Path, name: str, comp: str, level: float,

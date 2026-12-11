@@ -7,8 +7,8 @@ from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
-from app import config, jobs
-from app.routers import auth, case, fs, gpus, projects
+from app import config, jobs, vtkio
+from app.routers import auth, case, fs, gpus, movie, projects
 from app.routers import jobs as jobs_router
 
 DIST = Path(__file__).resolve().parents[2] / "frontend" / "dist"
@@ -27,12 +27,26 @@ def _raise_fd_limit() -> None:
             pass
 
 
+def _drop_stale_exports() -> None:
+    """Run zips used to be built in the cache before they were sent (export_*.zip) and stayed
+    there when the build or the transfer broke off; they are streamed now."""
+    for f in config.CACHE_DIR.glob("export_*"):
+        try:
+            if f.is_file():
+                f.unlink()
+        except OSError:
+            pass
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     config.ensure_dirs()
+    _drop_stale_exports()
+    movie.clear_all()
     _raise_fd_limit()
     await jobs.manager.startup()
     yield
+    vtkio.stop_warming()
     await jobs.manager.shutdown()
 
 
@@ -43,7 +57,7 @@ app = FastAPI(title="M-Star Post", lifespan=lifespan)
 # Viewer routes compress their own responses in the request thread instead (routers/case.py:
 # level 1, a plane or mesh in 10 to 35 ms), the others are sent as they are.
 _NO_GZIP = ("/api/case/plane", "/api/case/surface", "/api/case/iso", "/api/case/streamlines",
-            "/api/fs/download", "/api/fs/mesh", "/api/fs/image")
+            "/api/fs/download", "/api/fs/mesh", "/api/fs/image", "/api/movie")
 
 
 class _Compress:
@@ -57,7 +71,8 @@ class _Compress:
 
 
 app.add_middleware(_Compress, minimum_size=4096, compresslevel=6)
-for r in (auth.router, fs.router, projects.router, projects.catalog, case.router, jobs_router.router, gpus.router):
+for r in (auth.router, fs.router, projects.router, projects.catalog, case.router, jobs_router.router, gpus.router,
+          movie.router):
     app.include_router(r)
 
 

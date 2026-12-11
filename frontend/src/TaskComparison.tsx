@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { caseName, download, fmt, toCsv, type Project, type Run, type TaskDef } from "./api";
-import { COND, condOf, fmtPct, loadRunResults, newestFirst, pct, PCT_HELP, pickMetrics, runStamp, selectedCaseIds,
-         type Cell, type Column, type RunResults } from "./results";
+import { COND, condOf, fmtPct, loadRunResults, pct, PCT_HELP, pickMetrics, runStamp, selectedCaseIds, useNewestResults,
+         type Cell, type Column } from "./results";
 
 const when = (t: number | null) => (t ? new Date(t * 1000).toLocaleDateString() : "");
 const STORE = "mstar_post.taskcmp";
@@ -14,8 +14,6 @@ export default function TaskComparison({ project, task, runs, onOpenRun }: {
   onOpenRun: (name: string) => void;
 }) {
   const taskId = task?.id ?? runs[0]?.task ?? "";
-  const [loaded, setLoaded] = useState<Record<string, RunResults>>({});
-  const [error, setError] = useState<string | null>(null);
   const [showPct, setShowPct] = useState(true);
   const [onlySelected, setOnlySelected] = useState(true);
   const [picked, setPicked] = useState<string[] | null>(() => {
@@ -27,19 +25,8 @@ export default function TaskComparison({ project, task, runs, onOpenRun }: {
     else localStorage.removeItem(`${STORE}.${project.id}.${taskId}`);
   }, [picked, project.id, taskId]);
 
-  // finished runs, newest results first; loaded results are kept per run stamp, so a run made
-  // again (same folder name, new times) is read again
-  const done = newestFirst(runs.filter((r) => r.status === "done" || r.status === "unknown"));
-  const stamps = done.map(runStamp).join("|");
-  useEffect(() => {
-    let live = true;
-    setError(null);
-    done.filter((r) => !loaded[runStamp(r)]).forEach((r) =>
-      loadRunResults(project, r).then((res) => live && setLoaded((m) => ({ ...m, [runStamp(r)]: res })))
-        .catch((e) => live && setError(e.message)));
-    return () => { live = false; };
-  }, [stamps]); // eslint-disable-line react-hooks/exhaustive-deps
-  const pending = done.filter((r) => !loaded[runStamp(r)]).length;
+  // finished runs, newest results first; only the runs that supply a case are read
+  const { done, stamps, loaded, pending, error } = useNewestResults(project, runs, loadRunResults);
 
   // merge: newest run first; a case keeps the first (newest) run that has it (origin = its name)
   const merged = useMemo(() => {

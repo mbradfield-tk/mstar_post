@@ -203,6 +203,40 @@ def test_task_registry_base_and_addons(client):
     assert "stats_summary" in jobs.launcher_argv("dispersion", a, "bob") and "dispersion" not in jobs.launcher_argv("dispersion", a, "bob")[:8]
 
 
+def test_task_values_are_checked_and_relocated_cases_keep_their_folder():
+    from fastapi import HTTPException
+    from app import tasks as T
+    run = Path("/tmp/run")
+    for task, raw in ((T.STATS, {"tol": "nan"}), (T.STATS, {"window": 0}), (T.STATS, {"tol": -0.1}),
+                      (T.DISPERSION, {"workers": 0}), (T.DISPERSION, {"min_voxels": -8}),
+                      (T.ZONER, {"time": "inf"}), (T.ZONER, {"n_zones": 1e400}),
+                      (T.ZONER, {"variable": "edr --output-dir /elsewhere"}),
+                      (T.STATS, {"means_vars": ["--plot-html"]})):
+        with pytest.raises(HTTPException) as e:
+            T.coerce(task, raw)
+        assert e.value.status_code == 422, raw
+    assert T.coerce(T.STATS, {"time": 0, "window": "0.5"})["window"] == 0.5
+    # a case relocated on its own is no longer <root>/<id>: the script gets its folder
+    p = {"id": "x", "single": False, "root": "/r", "ref_case": "a"}
+    cases = [{"id": "a", "path": "/r/a"}, {"id": "g/b", "path": "/r/g/b_renamed"}]
+    a = T.STATS.build(p, cases, T.coerce(T.STATS, {}), run)[0]["argv"]
+    assert a[a.index("--cases") + 1:a.index("--cases") + 2] == ["a"] and "g/b" not in a
+    assert "--case-dir=g/b=/r/g/b_renamed" in a
+    only = T.STATS.build(p, cases[1:], T.coerce(T.STATS, {}), run)[0]["argv"]
+    assert "--cases" not in only and "--case-dir=g/b=/r/g/b_renamed" in only
+    one = T.STATS.build({**p, "single": True, "root": "/old/c"}, [{"id": "c", "path": "/new/c"}],
+                        T.coerce(T.STATS, {}), run)[0]["argv"]
+    assert "/new/c" in one and "/old/c" not in one
+
+
+def test_zoner_writes_no_vti_unless_asked(monkeypatch):
+    from app import jobs as J, tasks as T
+    monkeypatch.setattr(J, "make_shared_dir", lambda d: None)
+    p, cases = {"id": "x", "single": False, "root": "/r"}, [{"id": "a", "path": "/r/a"}]
+    assert "--no-vti" in T.ZONER.build(p, cases, T.coerce(T.ZONER, {}), Path("/tmp/run"))[0]["argv"]
+    assert "--no-vti" not in T.ZONER.build(p, cases, T.coerce(T.ZONER, {"vti": True}), Path("/tmp/run"))[0]["argv"]
+
+
 def test_gas_liquid_task(client):
     from fastapi import HTTPException
     from app import tasks as T
@@ -406,6 +440,35 @@ def test_project_metadata(client):
     assert p["owner"] == "tester" and len(p["purpose"]) == 80 and p["program"] == "TAK-360"
     s = next(x for x in client.get("/api/projects").json() if x["id"] == p["id"])
     assert (s["owner"], s["program"]) == ("tester", "TAK-360")
+
+
+def test_rename_project_preserves_identity_and_results(client):
+    p = client.post("/api/projects", json={"name": "Original", "root": str(client.root)}).json()
+    pid = p["id"]
+    run = config.PROJECTS_DIR / pid / "runs" / "r1"
+    run.mkdir(parents=True)
+    (run / "result.csv").write_text("case,value\nR1/caseA,42\n")
+    url = f"/api/projects/{pid}"
+
+    assert client.patch(url, json={"name": "  "}).status_code == 422
+    assert client.get(url, params={"details": False}).json()["name"] == "Original"
+    logout(client)
+    assert client.patch(url, json={"name": "Renamed"}).status_code == 401
+    login(client, "bob")
+    response = client.patch(url, json={"name": "  Renamed project  "})
+    assert response.status_code == 200
+    renamed = response.json()
+    assert (renamed["id"], renamed["name"], renamed["root"], renamed["ref_case"]) == (
+        pid, "Renamed project", p["root"], p["ref_case"])
+    assert [{k: c[k] for k in ("id", "uid", "path", "included")} for c in renamed["cases"]] == [
+        {k: c[k] for k in ("id", "uid", "path", "included")} for c in p["cases"]]
+    assert client.get(url, params={"details": False}).json()["name"] == "Renamed project"
+    assert next(x for x in client.get("/api/projects").json() if x["id"] == pid)["name"] == "Renamed project"
+    assert all(next(x for x in row["projects"] if x["id"] == pid)["name"] == "Renamed project"
+               for row in client.get("/api/cases", params={"details": False}).json())
+    assert [r["name"] for r in client.get(f"{url}/runs").json()] == ["r1"]
+    assert client.get(f"{url}/csv", params={"path": "runs/r1/result.csv"}).json()["rows"] == [["R1/caseA", 42]]
+    assert run.is_dir()
 
 
 def test_project_and_inventory(client):
@@ -799,6 +862,13 @@ def test_relocate_after_rename(client, monkeypatch):
     r = client.post(f"{url}/relocate", json={"cases": {"R2/caseA": str(client.root / "R2b" / "caseA")}}).json()
     c = next(c for c in r["cases"] if c["id"] == "R2/caseA")
     assert not c["missing"] and c["path"] == str(client.root / "R2b" / "caseA")
+    # a job still covers the relocated case, under its id (it used to be skipped with a log warning)
+    j = wait(client, client.post(f"{url}/run", json={"task": "stats_summary", "params": {"time": 1.5}}).json()["id"])
+    assert j["status"] == "done", client.get(f"/api/jobs/{j['id']}/log").json()["text"]
+    run = client.get(f"{url}/runs").json()[0]
+    assert "R2/caseA/stats_summary.csv" in run["csvs"]
+    t = client.get(f"{url}/csv", params={"path": f"{run['path']}/batch_summary_means.csv"}).json()
+    assert "R2/caseA" in [row[0] for row in t["rows"]]
     moved = client.root.parent / "data_new"
     client.root.rename(moved)
     monkeypatch.setattr(config, "ROOTS", [client.root.parent])
@@ -1244,3 +1314,296 @@ def test_marker_write_is_not_retried_on_every_load(client, monkeypatch):
     for _ in range(3):
         client.get(f"/api/projects/{p['id']}")
     assert len(calls) == 3
+
+
+def test_decimation_bound_does_not_grow_with_columns(client):
+    """Several columns share the bucket budget: <= 2 * max_points + 2 rows, peaks of every column kept."""
+    from app import cases
+    rng = np.random.default_rng(1)
+    n, k, mp = 60000, 12, 500
+    v = rng.standard_normal((n, k))
+    spikes = rng.choice(np.arange(1, n - 1), k, replace=False)
+    v[spikes, np.arange(k)] = 50.0  # one peak per column, each in another row
+    v[100:200, 3] = np.nan
+    idx = cases.decimate_idx(v, mp)
+    assert len(idx) <= 2 * mp + 2 and (np.diff(idx) > 0).all() and (idx[0], idx[-1]) == (0, n - 1)
+    assert set(spikes) <= set(idx)
+    kept = np.full_like(v, np.nan)
+    kept[idx] = v[idx]
+    edges = np.linspace(0, n, mp // k + 1).astype(int)
+    for a, b in zip(edges[:-1], edges[1:]):  # min and max of every bucket of every column
+        np.testing.assert_array_equal(np.nanmax(kept[a:b], axis=0), np.nanmax(v[a:b], axis=0))
+        np.testing.assert_array_equal(np.nanmin(kept[a:b], axis=0), np.nanmin(v[a:b], axis=0))
+    assert 2 * mp - 50 < len(cases.decimate_idx(v[:, 0], mp)) <= 2 * mp + 2  # one column: the whole budget
+    assert len(cases.decimate_idx(v[:, :3], 2)) <= 6  # more columns than buckets
+
+    case = client.root / "R1" / "caseA"
+    cols = [f"S{j} [m/s]" for j in range(k)]
+    with open(case / "out" / "Stats" / "Wide.txt", "w") as fh:
+        fh.write("\t".join(["Time [s]", *cols]) + "\n")
+        fh.writelines("\t".join([f"{i * 0.01:.2f}", *(f"{x:.9g}" for x in row)]) + "\n" for i, row in enumerate(v[:20000]))
+    s = client.get("/api/case/series", params={"path": str(case), "file": "Wide.txt", "columns": cols, "max_points": 400}).json()
+    assert len(s["t"]) <= 802 and all(len(s["columns"][c]) == len(s["t"]) for c in cols)
+    for j, c in enumerate(cols):
+        assert np.nanmax(np.array(s["columns"][c], float)) == pytest.approx(np.nanmax(v[:20000, j]))
+
+    p = client.post("/api/projects", json={"name": "dec", "root": str(client.root)}).json()
+    out = config.PROJECTS_DIR / p["id"] / "runs" / "r1" / "R1" / "caseA"
+    out.mkdir(parents=True)
+    with open(out / "wide.csv", "w") as fh:
+        fh.write(",".join(["time [s]", *cols]) + "\n")
+        fh.writelines(",".join([str(i), *(f"{x:.9g}" for x in row)]) + "\n" for i, row in enumerate(v[:20000]))
+    s = client.get(f"/api/projects/{p['id']}/runs/r1/series",
+                   params={"file": "wide.csv", "columns": cols, "max_points": 400}).json()["R1/caseA"]
+    assert len(s["t"]) <= 802
+    assert max(x for x in s["columns"][cols[5]] if x is not None) == pytest.approx(np.nanmax(v[:20000, 5]))
+
+
+def test_run_summaries_in_one_request(client):
+    """Every per-case *_summary.csv of a run in one reply (guests may read, as /csv)."""
+    p = client.post("/api/projects", json={"name": "sum", "root": str(client.root)}).json()
+    run = config.PROJECTS_DIR / p["id"] / "runs" / "r1"
+    (run / "R1" / "caseA").mkdir(parents=True)
+    (run / "R2" / "caseA" / "velocity").mkdir(parents=True)
+    (run / "R1" / "caseB").mkdir(parents=True)
+    (run / "R1" / "caseA" / "ua_summary.csv").write_text("case,UA [W/K],note\n0100,12.5,ok\n")
+    (run / "R2" / "caseA" / "velocity" / "zoner_summary.csv").write_text("case,CV (velocity) [(m/s)/(m/s)]\nR2/caseA,0.25\n")
+    (run / "R1" / "caseA" / "ua.csv").write_text("time [s],UA [W/K]\n0,1\n")   # not a summary
+    (run / "batch_summary.csv").write_text("case,file,variable,mean\n")         # run level: not per case
+    secret = config.PROJECTS_DIR / p["id"] / "outside_summary.csv"
+    secret.write_text("case,x\nsecret,1\n")
+    (run / "R1" / "caseB" / "link_summary.csv").symlink_to(secret)              # leaves the run folder
+    url = f"/api/projects/{p['id']}/runs/r1/summaries"
+    r = client.get(url).json()
+    assert r["files"] == [
+        {"path": "R1/caseA/ua_summary.csv", "columns": ["case", "UA [W/K]", "note"], "rows": [["0100", 12.5, "ok"]], "truncated": False},
+        {"path": "R2/caseA/velocity/zoner_summary.csv", "columns": ["case", "CV (velocity) [(m/s)/(m/s)]"],
+         "rows": [["R2/caseA", 0.25]], "truncated": False}]
+    assert r["failed"] == ["R1/caseB/link_summary.csv"] and "secret" not in json.dumps(r)
+    (run / "R1" / "caseA" / "ua_summary.csv").write_text("case,UA [W/K],note\n0100,99.25,again\n")  # a re-run: read again
+    assert client.get(url).json()["files"][0]["rows"] == [["0100", 99.25, "again"]]
+    logout(client)
+    assert client.get(url).status_code == 200
+    assert client.get(f"/api/projects/{p['id']}/runs/nope/summaries").status_code == 404
+
+
+def test_run_zip_is_streamed(client, tmp_path, monkeypatch):
+    """The zip is built while it is sent: nothing in the cache, an unreadable file is left out."""
+    import io
+    import zipfile
+    p = client.post("/api/projects", json={"name": "zip", "root": str(client.root)}).json()
+    run = config.PROJECTS_DIR / p["id"] / "runs" / "r1"
+    (run / "a").mkdir(parents=True)
+    table = "case,value\n" + "caseA,1.5\n" * 200000  # 2 MB: several chunks
+    image = os.urandom(3000)
+    (run / "x.csv").write_text(table)
+    (run / "a" / "p.png").write_bytes(image)
+    locked = run / "a" / "locked.csv"
+    locked.write_text("x\n")
+    locked.chmod(0)
+    monkeypatch.setattr(config, "CACHE_DIR", tmp_path / "no-cache")  # nowhere to build a file
+    try:
+        r = client.get(f"/api/projects/{p['id']}/zip", params={"path": "runs/r1"})
+    finally:
+        locked.chmod(0o644)
+    assert r.status_code == 200 and r.headers["content-type"] == "application/zip"
+    assert f'filename="{p["id"]}_r1.zip"' in r.headers["content-disposition"] and "content-encoding" not in r.headers
+    z = zipfile.ZipFile(io.BytesIO(r.content))
+    assert z.testzip() is None
+    want = ["r1/a/p.png", "r1/x.csv"] if os.geteuid() else ["r1/a/locked.csv", "r1/a/p.png", "r1/x.csv"]
+    assert z.namelist() == want
+    assert z.read("r1/x.csv").decode() == table and z.read("r1/a/p.png") == image
+    assert z.getinfo("r1/x.csv").compress_size < len(table) // 10 and z.getinfo("r1/a/p.png").compress_type == zipfile.ZIP_STORED
+    assert len(r.content) < len(table) // 5 and not (tmp_path / "no-cache").exists()
+    one = client.get(f"/api/projects/{p['id']}/zip", params={"path": "runs/r1/x.csv"})
+    assert zipfile.ZipFile(io.BytesIO(one.content)).namelist() == ["x.csv"]
+    assert client.get(f"/api/projects/{p['id']}/zip", params={"path": "runs/nope"}).status_code == 404
+
+
+def test_stale_exports_removed_at_startup(tmp_path, monkeypatch):
+    """Zips left in the cache by the former build-then-send export go when the service starts."""
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+    data = tmp_path / "app"
+    for k, v in (("DATA_DIR", data), ("PROJECTS_DIR", data / "projects"), ("CACHE_DIR", data / "cache"),
+                 ("DB_PATH", data / "jobs.db"), ("SECRET_PATH", data / "secret.key"), ("HELPER_MODE", "direct")):
+        monkeypatch.setattr(config, k, v)
+    (data / "cache" / "surf").mkdir(parents=True)
+    (data / "cache" / "export_p1_1764000000.zip").write_bytes(b"half a zip")
+    (data / "cache" / "surf" / "keep.mesh").write_bytes(b"MPM1")
+    jobs.manager.__init__()
+    with TestClient(app) as c:
+        assert c.get("/api/health").status_code == 200
+        assert [f.name for f in (data / "cache").iterdir()] == ["surf"]
+        assert (data / "cache" / "surf" / "keep.mesh").is_file()
+
+
+def test_job_log_tail(client):
+    """offset < 0 reads the end of the log: starts on a character, says where, continues from there."""
+    p = client.post("/api/projects", json={"name": "tail", "root": str(client.root)}).json()
+    script = client.root / "quiet.py"
+    script.write_text("print('x')\n")
+    j = client.post(f"/api/projects/{p['id']}/run", json={
+        "task": "custom_script", "cases": ["R2/caseA"], "params": {"script": str(script), "args": ""}}).json()
+    j = wait(client, j["id"])
+    log = Path(j["run_dir"]) / "job.log"
+    url = f"/api/jobs/{j['id']}/log"
+    body = ("ε→" * 500 + "\nlast line é😀\n").encode()  # characters of 2, 3 and 4 bytes
+    log.write_bytes(body)
+    for limit in range(20, 40):  # every way the first byte can fall into a character
+        r = client.get(url, params={"offset": -1, "limit": limit}).json()
+        assert r["size"] == r["offset"] == len(body)
+        assert 0 <= r["start"] - (len(body) - limit) <= 3
+        assert r["text"] == body[r["start"]:].decode() and "\ufffd" not in r["text"]
+    starts = {client.get(url, params={"offset": -1, "limit": n}).json()["start"] for n in range(1000, 1005)}
+    assert len(starts) == 3 and all(s % 5 in (0, 2) for s in starts)  # ε→ε→...: only first bytes of characters
+    whole = client.get(url, params={"offset": -1}).json()  # a short log: all of it
+    assert whole["start"] == 0 and whole["text"] == body.decode() and whole["offset"] == len(body)
+    with open(log, "ab") as fh:
+        fh.write("more → output\n".encode())
+    r = client.get(url, params={"offset": whole["offset"]}).json()
+    assert (r["start"], r["text"], r["offset"]) == (len(body), "more → output\n", r["size"])
+    log.unlink()
+    assert client.get(url, params={"offset": -1}).json() == {"start": 0, "offset": 0, "size": 0, "text": ""}
+
+
+def test_incomplete_vti_is_refused(client):
+    """A .vti that is still being written is an error for that frame, never data read past its end."""
+    vol = "out/Output/Volume/block0/Volume.{}.00000e+00.vti"
+    last = "Fluid 2 (Oil) Volume Fraction (-)"
+    for cid in ("R1/caseA", "R1/caseB"):  # raw appended (memory-mapped) / compressed (read by VTK)
+        case = client.root / cid
+        f = case / vol.format(2)
+        q = {"path": str(case), "file": vol.format(2), "array": last, "axis": 2, "pos": 0.015, "mask": False}
+        vel = {**q, "array": "Velocity Vector (m/s)", "comp": "0"}
+        assert client.get("/api/case/plane", params=q).status_code == 200
+        whole = f.read_bytes()
+        f.write_bytes(whole[:-300])  # the last array and the closing tags are not there yet
+        r = client.get("/api/case/plane", params=q)
+        assert r.status_code == 409 and "not complete" in r.json()["detail"] and f.name in r.json()["detail"]
+        assert client.get("/api/case/plane", params={**vel, "mask": True}).status_code == 409  # the mask needs the fractions
+        assert client.get("/api/case/mean", params={"path": str(case), "file": vol.format(2), "array": last}).status_code == 409
+        assert client.get("/api/case/fluid_center", params={"path": str(case), "file": vol.format(2)}).status_code == 409
+        assert client.get("/api/case/iso", params={**q, "level": 0.5}).status_code == 409
+        if cid == "R1/caseA":  # an array that is written out is served from the memory map
+            r = client.get("/api/case/plane", params=vel)
+            assert r.status_code == 200
+            np.testing.assert_array_equal(np.frombuffer(r.content, "<f4"), np.arange(30, 60, dtype=np.float32))
+        # the other frames are not affected; a series leaves the unfinished frame blank
+        assert client.get("/api/case/plane", params={**q, "file": vol.format(1)}).status_code == 200
+        body = {"path": str(case), "files": [vol.format(1), vol.format(2)], "array": last, "p": [0.03, 0.02, 0.02], "mask": False}
+        pts = client.post("/api/case/point", json=body).json()["points"]
+        assert pts[0]["value"] == 0.0 and pts[1]["value"] is None and pts[1]["incomplete"]
+        assert client.post("/api/case/point", json={**body, "files": [vol.format(2)]}).status_code == 409
+        region = {"path": str(case), "files": body["files"], "array": last, "axis": 2, "pos": 0.015, "mask": False,
+                  "poly": [[0, 0], [0.06, 0], [0.06, 0.05], [0, 0.05]]}
+        fr = client.post("/api/case/region_series", json=region).json()["frames"]
+        assert fr[0]["mean"] == 0.0 and fr[1]["mean"] is None and fr[1]["incomplete"] and fr[1]["unit"] == fr[0]["unit"]
+        assert client.post("/api/case/region_series", json={**region, "files": [vol.format(2)]}).status_code == 409
+        f.write_bytes(whole)  # written out: read as before
+        r = client.get("/api/case/plane", params=q)
+        assert r.status_code == 200 and not np.frombuffer(r.content, "<f4").any()
+
+
+def test_warm_queue_is_bounded_and_replaced(tmp_path, monkeypatch):
+    """A warm-up request counts 40 time steps and replaces what still waits for the same output."""
+    import threading
+    from app import vtkio
+    monkeypatch.setattr(config, "CACHE_DIR", tmp_path / "cache")
+    gate, started, done = threading.Event(), threading.Event(), []
+
+    def convert(p, max_tris, fmt):
+        done.append((p.parent.parent.name, p.parent.name, p.name, max_tris))
+        started.set()
+        gate.wait(10)
+    monkeypatch.setattr(vtkio, "surface_stl", convert)
+
+    def frames(kind: str, n: int, blocks: int = 1) -> list[Path]:
+        out = []
+        for i in range(n):
+            for b in range(blocks):
+                f = tmp_path / kind / f"block{b}" / f"s.{i:03d}.vtp"
+                f.parent.mkdir(parents=True, exist_ok=True)
+                f.touch()
+                out.append(f)
+        return out
+    vof, body = frames("VOF", 60, 2), frames("Body", 3)
+    try:
+        assert vtkio.warm_surfaces(vof, 1000) == 80  # 40 time steps x 2 blocks of the 60 asked for
+        assert started.wait(5)                       # the first conversion is under way
+        assert vtkio.warm_surfaces(body, 1000) == 3  # another output goes first, VOF keeps waiting
+        with vtkio._warm_lock:
+            assert len(vtkio._warm_queue) == 3 + 79
+        assert vtkio.warm_surfaces(vof[100:104], 500) == 4  # VOF again: its 79 waiting conversions are dropped
+        with vtkio._warm_lock:
+            waiting = [(it[1].parent.parent.name, it[1].parent.name, it[1].name, it[2]) for it in vtkio._warm_queue]
+        assert waiting == [("VOF", "block0", "s.050.vtp", 500), ("VOF", "block1", "s.050.vtp", 500),
+                           ("VOF", "block0", "s.051.vtp", 500), ("VOF", "block1", "s.051.vtp", 500),
+                           ("Body", "block0", "s.000.vtp", 1000), ("Body", "block0", "s.001.vtp", 1000),
+                           ("Body", "block0", "s.002.vtp", 1000)]
+        many = [f for k in range(30) for f in frames(f"K{k}", 40)]
+        for k in range(30):  # many outputs: what waits stays bounded, the newest first
+            vtkio.warm_surfaces(many[40 * k:40 * k + 40], 1000)
+        with vtkio._warm_lock:
+            assert len(vtkio._warm_queue) == vtkio._WARM_MAX and vtkio._warm_queue[0][1] == many[40 * 29]
+        vtkio.stop_warming()
+        assert vtkio.warm_surfaces(body, 1000) == 3
+    finally:
+        gate.set()
+    t0 = time.time()
+    while vtkio._warm_running and time.time() - t0 < 10:
+        time.sleep(0.02)
+    assert done == [("VOF", "block0", "s.000.vtp", 1000), *[("Body", "block0", f"s.{i:03d}.vtp", 1000) for i in range(3)]]
+
+
+def _png(w: int, h: int, rgb=(200, 30, 30)) -> bytes:
+    import io
+
+    from PIL import Image
+    buf = io.BytesIO()
+    Image.new("RGB", (w, h), rgb).save(buf, "PNG")
+    return buf.getvalue()
+
+
+@pytest.mark.skipif(not __import__("shutil").which("ffmpeg"), reason="needs ffmpeg")
+def test_movie(client):
+    """Viewer movies: frames posted in order are encoded to an MP4 that is fetched once and removed."""
+    from app.routers import movie
+    r = client.post("/api/movie", json={"fps": 5, "name": "case/1 Volume t0-2"})
+    assert r.status_code == 200, r.text
+    mid = r.json()["id"]
+    folder = config.CACHE_DIR / "movie" / mid
+    assert folder.is_dir()
+    # an odd frame size is padded for yuv420p; the frames must come in order and be images
+    for i in range(4):
+        r = client.post(f"/api/movie/{mid}/frame?index={i}", content=_png(101, 61, (40 * i, 80, 160)))
+        assert r.status_code == 200 and r.json()["frames"] == i + 1, r.text
+    assert client.post(f"/api/movie/{mid}/frame?index=9", content=_png(101, 61)).status_code == 409
+    assert client.post(f"/api/movie/{mid}/frame?index=4", content=b"not an image").status_code == 422
+    # another user cannot touch it, a guest cannot start one
+    logout(client)
+    assert client.post("/api/movie", json={"fps": 5}).status_code == 401
+    login(client, "other")
+    assert client.post(f"/api/movie/{mid}/finish").status_code == 404
+    assert client.get(f"/api/movie/{mid}/file").status_code == 404
+    logout(client)
+    login(client, "tester")
+    assert client.get(f"/api/movie/{mid}/file").status_code == 409  # not finished yet
+    r = client.post(f"/api/movie/{mid}/finish")
+    assert r.status_code == 200, r.text
+    assert r.json()["frames"] == 4 and r.json()["bytes"] > 0
+    r = client.get(f"/api/movie/{mid}/file")
+    assert r.status_code == 200 and r.headers["content-type"] == "video/mp4"
+    assert 'filename="case_1_Volume_t0-2.mp4"' in r.headers["content-disposition"]
+    assert r.content[4:8] == b"ftyp" and "content-encoding" not in r.headers
+    assert not folder.exists() and mid not in movie._movies  # fetched once, then removed
+    assert client.get(f"/api/movie/{mid}/file").status_code == 404
+    # limits: two open movies per user; cancel removes one; a movie without frames is refused
+    a, b = (client.post("/api/movie", json={"fps": 2}).json()["id"] for _ in range(2))
+    assert client.post("/api/movie", json={"fps": 2}).status_code == 429
+    assert client.delete(f"/api/movie/{a}").status_code == 200
+    assert not (config.CACHE_DIR / "movie" / a).exists()
+    assert client.post(f"/api/movie/{b}/finish").status_code == 422
+    assert not (config.CACHE_DIR / "movie" / b).exists()
+    assert client.post("/api/movie", json={"fps": 0}).status_code == 422

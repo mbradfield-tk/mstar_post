@@ -9,13 +9,14 @@ const FILTER_KEY = "mstar_post.dashboard.filters";
 type Filters = Partial<Record<keyof ProjectMeta, string>>;
 type SortKey = keyof ProjectMeta | "name" | "root" | "cases" | "runs" | "created";
 
-// Start page: every project as a card; open one, create or delete.
-export default memo(function Dashboard({ projects, current, lastOpened, onOpen, onNew, onDelete, onFiles, onTheory, onGpus }: {
+// Start page: every project as a card; open, create, rename or delete.
+export default memo(function Dashboard({ projects, current, lastOpened, onOpen, onNew, onRename, onDelete, onFiles, onTheory, onGpus }: {
   projects: ProjectSummary[];
   current: string | null;
   lastOpened: string | null;
   onOpen: (id: string) => void;
   onNew: () => void;
+  onRename: (p: ProjectSummary) => void;
   onDelete: (p: ProjectSummary) => void;
   onFiles: () => void;
   onTheory: () => void;
@@ -143,6 +144,7 @@ export default memo(function Dashboard({ projects, current, lastOpened, onOpen, 
                   <td className="small mono muted" title={p.root}>{p.root}</td>
                   <td className="nowrap">
                     <button className="primary small" onClick={(e) => { e.stopPropagation(); onOpen(p.id); }}>{p.id === current ? "Continue" : "Open"}</button>{" "}
+                    {me.user && <button className="small" onClick={(e) => { e.stopPropagation(); onRename(p); }}>Rename</button>}{" "}
                     {me.canManage(p.owner) && <button className="danger small" onClick={(e) => { e.stopPropagation(); onDelete(p); }}
                       title="delete the project and its run outputs; case folders are not touched">Delete</button>}</td>
                 </tr>))}</tbody>
@@ -152,7 +154,7 @@ export default memo(function Dashboard({ projects, current, lastOpened, onOpen, 
         {layout === "tiles" && <div className="project-grid">
           {shown.map((p) => (
             <div key={p.id} className={`project-card${p.id === current ? " active" : ""}`} onClick={() => onOpen(p.id)}
-                 role="button" tabIndex={0} onKeyDown={(e) => e.key === "Enter" && onOpen(p.id)}>
+                 role="button" tabIndex={0} onKeyDown={(e) => e.target === e.currentTarget && e.key === "Enter" && onOpen(p.id)}>
               <div className="row">
                 <b className="grow">{p.name}</b>
                 {p.id === current ? <span className="tag">open</span> : p.id === lastOpened ? <span className="tag">last opened</span> : null}
@@ -174,6 +176,7 @@ export default memo(function Dashboard({ projects, current, lastOpened, onOpen, 
               <div className="row">
                 <button className="primary" onClick={(e) => { e.stopPropagation(); onOpen(p.id); }}>{p.id === current ? "Continue" : "Open"}</button>
                 <span className="grow" />
+                {me.user && <button className="small" onClick={(e) => { e.stopPropagation(); onRename(p); }}>Rename</button>}
                 {me.canManage(p.owner) && <button className="danger small" onClick={(e) => { e.stopPropagation(); onDelete(p); }} title="delete the project and its run outputs; case folders are not touched">Delete</button>}
               </div>
             </div>
