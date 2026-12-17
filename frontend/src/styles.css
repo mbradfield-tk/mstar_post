@@ -258,6 +258,17 @@ th.sortable { cursor: pointer; }
 .panel-row { background: var(--panel-2); border: 1px solid var(--line); border-radius: 6px; padding: 4px 8px; }
 .chips { display: inline-flex; flex-wrap: wrap; gap: 4px; }
 .chip { background: var(--accent-bg); color: var(--accent); border-radius: 10px; padding: 1px 4px 1px 8px; font-size: 13px; }
+.run-scope { border: 1px solid var(--accent); border-left-width: 4px; border-radius: 6px; background: var(--accent-bg);
+  padding: 8px 10px; margin: 8px 0; }
+.run-scope.empty { border-color: var(--bad); background: var(--error-bg); }
+.run-scope-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 5px; }
+.run-scope-count { font-size: 13px; font-weight: 700; }
+.run-scope .chips { display: flex; margin-top: 4px; }
+.run-scope-more { margin-top: 5px; }
+.run-scope-more summary { font-size: 13px; }
+.run-scope-more .chips { margin-top: 5px; }
+.run-scope-ref { margin-top: 5px; color: var(--muted); }
+.run-output-note { margin-top: 6px; }
 .chip button { border: none; background: transparent; padding: 0 3px; color: inherit; }
 .chip.ref { outline: 1px solid var(--accent); font-weight: 600; }
 .chip.gone { text-decoration: line-through; opacity: 0.6; }

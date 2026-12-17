@@ -1,10 +1,12 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ComponentProps } from "react";
+import { lazy, Suspense, useCallback, useContext, useEffect, useMemo, useRef, useState, type ComponentProps } from "react";
 import { api, AXES, copyText, download, fmt, solvesNow, toCsv, type Inventory, type OutputKind, type PointValue, type Project, type ProjectCase, type SolveState } from "./api";
 import { SolveTag, useSolves } from "./CasesView";
 import { cmapLut, hasFinite, logRange, smoothed } from "./cmap";
 import { traceStreamlines, type Vec2 } from "./flow";
 import { clearLicCache, licNow, runLic } from "./lic";
 import { clearPlaneCache, fetchPlane, fieldOf, holdPlanes, isAbort, planeNow, type Plane } from "./plane";
+import { BAND, NEUTRAL, paletteColors } from "./palette";
+import { ThemeContext } from "./theme";
 import SliceCanvas, { type Overlay, type Region, type RegionShape, type Tool } from "./SliceCanvas";
 import { useEvent, usePageVisible } from "./visible";
 import type { Snap } from "./capture";
@@ -1773,14 +1775,15 @@ function RegionCard({ rows, region, t, smooth, onClear, series, onOverTime, onCl
     setTimeout(() => setCopied(null), 1500);
   };
   // the figure is rebuilt only when its data, the intervals or the time marker change
+  const pal = paletteColors(undefined, useContext(ThemeContext) === "dark");  // the plot follows the app theme
   const plot = useMemo(() => s && {
     data: s.rows.flatMap((r, ci) => {
       const lines: Plotly.Data[] = [{ type: "scatter", mode: "lines+markers", x: r.t, y: r.mean, name: r.id, legendgroup: r.id,
-                                      marker: { size: 4 }, line: { color: PALETTE[ci % PALETTE.length] } }];
+                                      marker: { size: 4 }, line: { color: pal[ci % pal.length] } }];
       if (band) lines.push({ type: "scatter", mode: "lines", x: [...r.t, ...[...r.t].reverse()], legendgroup: r.id, showlegend: false,
         y: [...r.mean.map((m, i) => (m === null || r.std[i] === null ? null : m + r.std[i]!)),
             ...r.mean.map((m, i) => (m === null || r.std[i] === null ? null : m - r.std[i]!)).reverse()],
-        fill: "toself", line: { width: 0 }, fillcolor: PALETTE[ci % PALETTE.length] + "33", hoverinfo: "skip" });
+        fill: "toself", line: { width: 0 }, fillcolor: pal[ci % pal.length] + "33", hoverinfo: "skip" });
       return lines;
     }),
     layout: {
@@ -1789,10 +1792,10 @@ function RegionCard({ rows, region, t, smooth, onClear, series, onOverTime, onCl
       shapes: [
         ...(intervals.trim() ? ivs.map((iv) => ({ type: "rect" as const, xref: "x" as const, yref: "paper" as const,
           x0: Number.isFinite(iv[0]) ? iv[0] : tMin, x1: Number.isFinite(iv[1]) ? iv[1] : tMax, y0: 0, y1: 1,
-          fillcolor: "rgba(120,160,220,0.15)", line: { width: 0 } })) : []),
-        { type: "line" as const, x0: t, x1: t, yref: "paper" as const, y0: 0, y1: 1, line: { dash: "dot" as const, color: "grey" } }],
+          fillcolor: BAND, line: { width: 0 } })) : []),
+        { type: "line" as const, x0: t, x1: t, yref: "paper" as const, y0: 0, y1: 1, line: { dash: "dot" as const, color: NEUTRAL } }],
     },
-  }, [s, band, intervals, t]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [s, band, intervals, t, pal]); // eslint-disable-line react-hooks/exhaustive-deps
   return (
     <div className="card">
       <div className="row"><b className="grow">Region average</b>
@@ -1851,7 +1854,6 @@ function RegionCard({ rows, region, t, smooth, onClear, series, onOverTime, onCl
     </div>
   );
 }
-const PALETTE = ["#1f77b4", "#ff7f0e", "#2ca02c", "#d62728", "#9467bd", "#8c564b"];
 
 // Point probe results for the current frame, plus the optional time series at the point.
 function PointCard({ p, t, rows, series, onCloseSeries }: {
@@ -1869,7 +1871,7 @@ function PointCard({ p, t, rows, series, onCloseSeries }: {
   const plot = useMemo(() => s && {
     data: s.rows.map((r) => ({ type: "scatter" as const, mode: "lines+markers" as const, x: r.t, y: r.v, name: r.id })),
     layout: { xaxis: { title: { text: "time [s]" } }, yaxis: { title: { text: s.label } },
-              shapes: [{ type: "line" as const, x0: t, x1: t, yref: "paper" as const, y0: 0, y1: 1, line: { dash: "dot" as const, color: "grey" } }] },
+              shapes: [{ type: "line" as const, x0: t, x1: t, yref: "paper" as const, y0: 0, y1: 1, line: { dash: "dot" as const, color: NEUTRAL } }] },
   }, [s, t]);
   return (
     <div className="card">

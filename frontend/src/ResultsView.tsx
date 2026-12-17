@@ -10,6 +10,8 @@ import StatsSeries from "./StatsSeries";
 import TaskComparison from "./TaskComparison";
 import AllResults from "./AllResults";
 import CaseSelect from "./CaseSelect";
+import DispersionScaling from "./DispersionScaling";
+import { usePlotStyle } from "./PlotStyle";
 import { clearResultsCache, fileForCases, runHasCases, runStamp, selectedCaseIds } from "./results";
 import { clearZonerCache } from "./zoner";
 
@@ -28,12 +30,16 @@ const SECTIONS: [Section, string, string][] = [
   ["files", "Files", "every table (and legacy HTML plot or image) of the run"],
   ["series", "Case time series", "any variable of one case over time"],
 ];
-type CmpSection = "key" | "all" | "series";
+type CmpSection = "key" | "all" | "series" | "scale";
 const CMP_SECTIONS: [CmpSection, string, string][] = [
   ["key", "Key results", "the headline metrics of every case, merged over all runs of this job type"],
   ["all", "All results", "pick any steady-state mean across all cases: M-Star Stats variables, summary means and derived values"],
   ["series", "Case time series", "any variable over time, several cases on one figure"],
 ];
+// liquid-liquid dispersion only: the comparison against the reference case (same view as Plots > Dispersion & K)
+const SCALE_SECTION: [CmpSection, string, string] =
+  ["scale", "Hold time & speed vs reference", "interfacial area, transfer coefficients, hold-time factor and matching agitator speed of every case against the reference case"];
+const SCALE_TASK = "dispersion";
 
 export default function ResultsView({ project, runName, onRunChange, onProjectChange, active, onReset }: {
   project: Project;
@@ -68,6 +74,10 @@ export default function ResultsView({ project, runName, onRunChange, onProjectCh
   const runCases = Array.isArray(runIds) ? project.cases.filter((c) => runIds.includes(c.id)) : [];
   const openFile = (f: string) => { setFile(f); setSection("files"); };
   const openRun = (name: string) => { setCompareTask(null); onRunChange(name); };
+  const cmpSections = compareTask === SCALE_TASK ? [...CMP_SECTIONS, SCALE_SECTION] : CMP_SECTIONS;
+  const cmpShown = cmpSections.some(([k]) => k === cmpSection) ? cmpSection : "key";  // "scale" only exists for dispersion
+  const refCase = project.ref_case && project.cases.some((c) => c.id === project.ref_case) ? project.ref_case : project.cases[0]?.id ?? "";
+  const [plotStyle] = usePlotStyle(project, refCase);
   const taskLabel = (id: string | null) => tasks.find((t) => t.id === id)?.label ?? id ?? "unknown job type";
   const byTask = shownRuns.reduce((m, r) => m.set(r.task ?? "", [...(m.get(r.task ?? "") ?? []), r]), new Map<string, Run[]>());
 
@@ -218,21 +228,23 @@ export default function ResultsView({ project, runName, onRunChange, onProjectCh
             </div>
             <div className="row section-bar">
               <span className="seg">
-                {CMP_SECTIONS.map(([k, label, help]) => (
-                  <button key={k} className={cmpSection === k ? "primary" : ""} title={help} onClick={() => setCmpSection(k)}>{label}</button>))}
+                {cmpSections.map(([k, label, help]) => (
+                  <button key={k} className={cmpShown === k ? "primary" : ""} title={help} onClick={() => setCmpSection(k)}>{label}</button>))}
               </span>
-              <span className="small muted">{CMP_SECTIONS.find(([k]) => k === cmpSection)?.[2]}</span>
+              <span className="small muted">{cmpSections.find(([k]) => k === cmpShown)?.[2]}</span>
             </div>
-            {cmpSection === "key" && (
+            {cmpShown === "scale" && (
+              <DispersionScaling key={rev} project={project} style={plotStyle} active={active} refCase={refCase} />)}
+            {cmpShown === "key" && (
               <TaskComparison key={`${compareTask}|${rev}`} project={project} task={tasks.find((t) => t.id === compareTask)}
                               runs={byTask.get(compareTask) ?? []} onOpenRun={openRun} />)}
-            {cmpSection === "all" && (
+            {cmpShown === "all" && (
               <div className="card">
                 <AllResults key={`${compareTask}|${rev}`} project={project} runs={byTask.get(compareTask) ?? []} storeKey={`task.${compareTask}`} />
               </div>)}
-            {cmpSection === "series" && (
+            {cmpShown === "series" && (
               <div className="card">
-                <StatsSeries key={compareTask} project={project} multi storeKey={`task.${compareTask}`} active={active}
+                <StatsSeries key={compareTask} project={project} multi storeKey={`task.${compareTask}`} active={active} style={plotStyle}
                              runs={(byTask.get(compareTask) ?? []).filter((r) => r.status === "done" || r.status === "unknown")} />
               </div>)}
           </>
@@ -262,6 +274,14 @@ export default function ResultsView({ project, runName, onRunChange, onProjectCh
             {section === "overview" && (
               <>
                 <RunSummary key={rev} project={project} run={run} task={tasks.find((t) => t.id === run.task)} onOpenFile={openFile} />
+                {run.task === SCALE_TASK && (
+                  <div className="card small">
+                    <b>Against the reference case:</b> the interfacial-area and transfer-coefficient ratios, the hold-time factor and the agitator
+                    speed that matches the reference are worked out over all dispersion runs of the project.{" "}
+                    <a onClick={() => { setCompareTask(SCALE_TASK); setCmpSection("scale"); }}>Open hold time &amp; speed vs reference</a>
+                    <span className="muted"> (also Plots &gt; Dispersion &amp; K)</span>
+                  </div>
+                )}
                 {runCases.length > 0 && (
                   <details className="card">
                     <summary><b>Simulation time</b> <span className="small muted">{simTimeSummary(runCases)}</span></summary>
@@ -283,7 +303,7 @@ export default function ResultsView({ project, runName, onRunChange, onProjectCh
 
             {section === "series" && (
               <div className="card">
-                <StatsSeries project={project} active={active} onSelect={(caseId, f, src) => setSeriesSel({ caseId, file: f, src })} />
+                <StatsSeries project={project} active={active} style={plotStyle} onSelect={(caseId, f, src) => setSeriesSel({ caseId, file: f, src })} />
                 {seriesSel && seriesHtml && (
                   <div className="small muted">
                     Legacy HTML plot of all variables of {seriesSel.file} for this case in this run: <a onClick={() => openFile(seriesHtml)}>{seriesHtml}</a>

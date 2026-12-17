@@ -1,21 +1,14 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import type { Project } from "./api";
 import { caseName } from "./api";
+import { BAR, BAR_PCT, DEFAULT_PALETTE, inkColor, PALETTES, paletteColors } from "./palette";
+import { ThemeContext } from "./theme";
 
-export const PALETTES: Record<string, string[]> = {
-  "Plotly": ["#1f77b4", "#ff7f0e", "#2ca02c", "#d62728", "#9467bd",
-             "#8c564b", "#e377c2", "#7f7f7f", "#bcbd22", "#17becf"],
-  "Okabe-Ito (colorblind)": ["#E69F00", "#56B4E9", "#009E73", "#F0E442", "#0072B2",
-                             "#D55E00", "#CC79A7", "#000000"],
-  "Tableau 10": ["#4E79A7", "#F28E2B", "#E15759", "#76B7B2", "#59A14F",
-                 "#EDC948", "#B07AA1", "#FF9DA7", "#9C755F", "#BAB0AC"],
-  "Dark2": ["#1b9e77", "#d95f02", "#7570b3", "#e7298a", "#66a61e", "#e6ab02", "#a6761d", "#666666"],
-  "Greys": ["#000000", "#555555", "#888888", "#bbbbbb"],
-};
 const FONTS = ["Open Sans, sans-serif", "Arial, sans-serif", "Helvetica, sans-serif",
                "Times New Roman, serif", "Courier New, monospace"];
 
-export type PlotStyle = {
+// what the user sets (saved per project)
+export type StyleOptions = {
   plotTheme: "app" | "dark" | "light";
   font: string; fontSize: number; titleSize: number; tickSize: number;
   xTickAngle: "auto" | number; yTickAngle: "auto" | number;
@@ -23,35 +16,67 @@ export type PlotStyle = {
   palette: string; caseColors: Record<string, string>; barsByCase: boolean;
   barColor: string; pctColor: string; lineWidth: number; markerSize: number;
   heightScale: number; exportScale: number;
+  v: number;
 };
-export const DEFAULT_STYLE: PlotStyle = {
+// what the plots get: the options plus what follows from the theme and the case selection.
+// dark = the plot background is dark, ink = the strongest colour against it,
+// order = colour slot of each case: the selected cases first, so they get the strongest colours, with the
+// reference case on the second slot (ink: black / white), so the cases compared with it start at brand red
+export type PlotStyle = StyleOptions & { dark: boolean; ink: string; order: Record<string, number> };
+
+const STYLE_V = 3;
+export const DEFAULT_STYLE: StyleOptions = {
   plotTheme: "app",
   font: FONTS[0], fontSize: 12, titleSize: 13, tickSize: 11, xTickAngle: "auto", yTickAngle: "auto",
-  legend: "top", grid: true, palette: "Plotly", caseColors: {}, barsByCase: false,
-  barColor: "#4682b4", pctColor: "#cd5c5c", lineWidth: 1.3, markerSize: 10,
+  legend: "top", grid: true, palette: DEFAULT_PALETTE, caseColors: {}, barsByCase: false,
+  barColor: BAR, pctColor: BAR_PCT, lineWidth: 1.3, markerSize: 10,
   heightScale: 1, exportScale: 2,
+  v: STYLE_V,
 };
+// colours of a style saved before the corporate palette became the default (v < 3): they go back to
+// the defaults once, also a palette or per-case colours chosen then; choices made afterwards are kept
+const COLOR_KEYS = ["palette", "caseColors", "barColor", "pctColor"];
 
-export function usePlotStyle(pid: string): [PlotStyle, (s: PlotStyle) => void] {
-  const key = `mstar_post.plotstyle.${pid}`;
-  const load = () => {
-    try { return { ...DEFAULT_STYLE, ...JSON.parse(localStorage.getItem(key) ?? "{}") }; } catch { return DEFAULT_STYLE; }
-  };
-  const [style, setStyle] = useState<PlotStyle>(load);
+const optionsOf = (s: StyleOptions): StyleOptions =>
+  Object.fromEntries(Object.keys(DEFAULT_STYLE).map((k) => [k, s[k as keyof StyleOptions]])) as StyleOptions;
+
+function loadOptions(key: string): StyleOptions {
+  try {
+    const saved = JSON.parse(localStorage.getItem(key) ?? "{}");
+    if (saved.v !== STYLE_V) for (const k of COLOR_KEYS) delete saved[k];
+    return optionsOf({ ...DEFAULT_STYLE, ...saved, v: STYLE_V });
+  } catch { return DEFAULT_STYLE; }
+}
+
+export function usePlotStyle(project: Project, refCase?: string | null): [PlotStyle, (s: StyleOptions) => void] {
+  const key = `mstar_post.plotstyle.${project.id}`;
+  const [options, setOptions] = useState<StyleOptions>(() => loadOptions(key));
   const loadedFor = useRef(key);  // the initial state already is the saved style: reload only for another project
-  useEffect(() => { if (loadedFor.current !== key) { loadedFor.current = key; setStyle(load()); } }, [key]); // eslint-disable-line react-hooks/exhaustive-deps
-  useEffect(() => localStorage.setItem(key, JSON.stringify(style)), [key, style]);
+  useEffect(() => { if (loadedFor.current !== key) { loadedFor.current = key; setOptions(loadOptions(key)); } }, [key]);
+  useEffect(() => localStorage.setItem(key, JSON.stringify(options)), [key, options]);
+  const appTheme = useContext(ThemeContext);
+  const dark = (options.plotTheme === "app" ? appTheme : options.plotTheme) === "dark";
+  const selKey = project.cases.map((c) => `${c.included ? 1 : 0}${c.id}`).join("|");
+  const order = useMemo(() => {
+    const sel = project.cases.filter((c) => c.included);
+    const list = (sel.length ? [...sel, ...project.cases.filter((c) => !c.included)] : project.cases).map((c) => c.id);
+    const n = sel.length || list.length, at = refCase ? list.indexOf(refCase) : -1;
+    if (at >= 0 && at < n && n > 1) { list.splice(at, 1); list.splice(1, 0, refCase!); }
+    return Object.fromEntries(list.map((id, i) => [id, i]));
+  }, [selKey, refCase]); // eslint-disable-line react-hooks/exhaustive-deps
+  const style = useMemo(() => ({ ...options, dark, ink: inkColor(dark), order }), [options, dark, order]);
+  const setStyle = useCallback((s: StyleOptions) => setOptions(optionsOf(s)), []);
   return [style, setStyle];
 }
 
-// Color of the i-th case: user override, else the palette entry.
-export const caseColor = (s: PlotStyle, id: string, i: number) => {
-  const pal = PALETTES[s.palette] ?? PALETTES.Plotly;
-  return s.caseColors[id] || pal[Math.max(0, i) % pal.length];
+// Color of a case: user override, else the palette entry of its slot.
+export const caseColor = (s: PlotStyle, id: string) => {
+  const pal = paletteColors(s.palette, s.dark);
+  return s.caseColors[id] || pal[(s.order[id] ?? 0) % pal.length];
 };
 
 // Layout overrides from the style; axis keys get fonts, grid and tick angles merged in.
-export function styleLayout(s: PlotStyle, layout: Record<string, unknown>, nLegend = 0): Record<string, unknown> {
+export function styleLayout(s: StyleOptions, layout: Record<string, unknown>, nLegend = 0): Record<string, unknown> {
   const out: Record<string, unknown> = { ...layout, font: { family: s.font, size: s.fontSize } };
   const keys = Object.keys(layout).filter((k) => /^[xy]axis\d*$/.test(k));
   for (const k of new Set([...keys, "xaxis", "yaxis"])) {
@@ -106,12 +131,12 @@ function NumField({ label, value, min, max, step, onChange }: {
 }
 
 export function PlotStyleEditor({ style, setStyle, project, caseIds }: {
-  style: PlotStyle; setStyle: (s: PlotStyle) => void; project: Project; caseIds: string[];
+  style: PlotStyle; setStyle: (s: StyleOptions) => void; project: Project; caseIds: string[];
 }) {
-  const set = (p: Partial<PlotStyle>) => setStyle({ ...style, ...p });
-  const num = (k: keyof PlotStyle, label: string, min: number, max: number, step = 1) => (
+  const set = (p: Partial<StyleOptions>) => setStyle({ ...style, ...p });
+  const num = (k: keyof StyleOptions, label: string, min: number, max: number, step = 1) => (
     <NumField label={label} value={style[k] as number} min={min} max={max} step={step}
-              onChange={(v) => set({ [k]: v } as Partial<PlotStyle>)} />
+              onChange={(v) => set({ [k]: v } as Partial<StyleOptions>)} />
   );
   const angle = (k: "xTickAngle" | "yTickAngle", label: string) => (
     <label>{label} <select value={String(style[k])}
@@ -119,7 +144,7 @@ export function PlotStyleEditor({ style, setStyle, project, caseIds }: {
       {ANGLES.map((a) => <option key={a} value={String(a)}>{a === "auto" ? "auto" : `${a}\u00b0`}</option>)}
     </select></label>
   );
-  const changed = JSON.stringify(style) !== JSON.stringify(DEFAULT_STYLE);
+  const changed = JSON.stringify(optionsOf(style)) !== JSON.stringify(DEFAULT_STYLE);
   const group = (title: string, children: React.ReactNode, hint?: string) => (
     <fieldset className="style-group" title={hint}><legend>{title}</legend>{children}</fieldset>
   );
@@ -129,7 +154,7 @@ export function PlotStyleEditor({ style, setStyle, project, caseIds }: {
       <div className="style-grid">
         {group("Appearance", <>
           <label title="light gives white figures for reports (also in the PNG/SVG export)">Background <select value={style.plotTheme}
-            onChange={(e) => set({ plotTheme: e.target.value as PlotStyle["plotTheme"] })}>
+            onChange={(e) => set({ plotTheme: e.target.value as StyleOptions["plotTheme"] })}>
             <option value="app">as app theme</option><option value="dark">dark</option>
             <option value="light">light (reports)</option></select></label>
           <label>Font <select value={style.font} onChange={(e) => set({ font: e.target.value })}>
@@ -144,7 +169,7 @@ export function PlotStyleEditor({ style, setStyle, project, caseIds }: {
         {group("Axes & legend", <>
           {angle("xTickAngle", "x ticks")}
           {angle("yTickAngle", "y ticks")}
-          <label>Legend <select value={style.legend} onChange={(e) => set({ legend: e.target.value as PlotStyle["legend"] })}>
+          <label>Legend <select value={style.legend} onChange={(e) => set({ legend: e.target.value as StyleOptions["legend"] })}>
             {["top", "right", "bottom", "hidden"].map((l) => <option key={l}>{l}</option>)}</select></label>
         </>)}
         {group("Lines & bars", <>
@@ -168,10 +193,12 @@ export function PlotStyleEditor({ style, setStyle, project, caseIds }: {
           {Object.keys(style.caseColors).length > 0 && <button onClick={() => set({ caseColors: {} })}>Use palette for all</button>}
           <span className="muted">click a swatch to override one case; the same colors are used in every plot mode</span>
         </div>
+        <div className="small muted">Colors go to the selected cases in their order in the project, strongest contrast first (the reference case takes the second one), and repeat after {paletteColors(style.palette, style.dark).length}.
+          {style.palette === DEFAULT_PALETTE && " Takeda: the corporate palette (red, neutrals, blue-greys), in dark shades on light plots and light tints on dark plots; the reference case is black / white."}</div>
         <div className="swatches">
-          {caseIds.map((id, i) => (
+          {[...caseIds].sort((a, b) => (style.order[a] ?? 0) - (style.order[b] ?? 0)).map((id) => (
             <label key={id} className={`swatch-chip${style.caseColors[id] ? " custom" : ""}`} title={`${id}${style.caseColors[id] ? " (custom color)" : ""}`}>
-              <input type="color" value={caseColor(style, id, i)}
+              <input type="color" value={caseColor(style, id).toLowerCase()}
                 onChange={(e) => set({ caseColors: { ...style.caseColors, [id]: e.target.value } })} />
               <span>{caseName(project, id)}</span>
             </label>

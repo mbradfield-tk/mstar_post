@@ -1,9 +1,11 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useContext, useEffect, useMemo, useRef, useState } from "react";
 import type Plotly from "plotly.js-dist-min";
 import { api, caseName, download, fmt, toCsv, type Project, type ProjectCase, type Run, type RunSeriesFile,
          type Series, type SeriesStat, type StatsFile } from "./api";
 import Plot from "./Plot";
+import { BAND, inkColor } from "./palette";
 import { caseColor, type PlotStyle } from "./PlotStyle";
+import { ThemeContext } from "./theme";
 import { newestFirst, runSeriesFiles, runStamp } from "./results";
 
 const KEY = "mstar_post.statsseries";
@@ -260,7 +262,9 @@ export default function StatsSeries({ project, cases, style, onSelect, multi, ru
     for (let i = 0; i < tv.v.length; i++) if (tv.v[i] !== null && tv.t[i] >= wa && tv.t[i] <= wb) got++;
     return s.n > got;
   }));
-  const colorOf = (id: string) => style ? caseColor(style, id, project.cases.findIndex((x) => x.id === id)) : undefined;
+  const colorOf = (id: string) => style ? caseColor(style, id) : undefined;
+  const appTheme = useContext(ThemeContext);
+  const ink = style?.ink ?? inkColor(appTheme === "dark");  // mean lines: readable over any trace color
   const title = multi && sel.length > 1 ? `${sel.length} cases: ${file}` : `${c ? caseName(project, c.id) : ""}: ${file}`;
   // The figure is rebuilt only when its inputs change: renders for the statistics requests or a filter
   // being typed must not make Plot redraw every trace. Mean lines (one case) only for up-to-date statistics.
@@ -290,16 +294,16 @@ export default function StatsSeries({ project, cases, style, onSelect, multi, ru
     margin: { t: 40 + (series.length > 1 ? 24 * Math.ceil(series.length / 4) + 8 : 0), r: 20, b: 50, l: 70 },
     shapes: [
       { type: "rect" as const, xref: "x" as const, yref: "paper" as const, x0: a, x1: b, y0: 0, y1: 1,
-        fillcolor: "rgba(96,165,250,0.12)", line: { width: 0 }, layer: "below" as const },
+        fillcolor: BAND, line: { width: 0 }, layer: "below" as const },
       ...means.flatMap((m, i) => (m === null ? [] : [{ type: "line" as const, xref: "x" as const, yref: (i ? `y${i + 1}` : "y") as Plotly.YAxisName,
-        x0: a, x1: b, y0: m, y1: m, line: { color: "#ef4444", dash: "dot" as const, width: 1.5 } }])),
+        x0: a, x1: b, y0: m, y1: m, line: { color: ink, dash: "dot" as const, width: 1.5 } }])),
     ],
     xaxis: { title: { text: "Time [s]" }, anchor: cols.length > 1 ? `y${cols.length}` : "y" } as Partial<Plotly.LayoutAxis>,
     ...Object.fromEntries(cols.map((x, i) => [i ? `yaxis${i + 1}` : "yaxis", {
       title: { text: x, font: { size: 11 } },
       domain: [1 - (i + 1) / cols.length + (i < cols.length - 1 ? 0.03 : 0), 1 - i / cols.length - (i ? 0.03 : 0)],
     }])),
-  }), [title, series.length, a, b, cols.join("|"), means.join("|")]); // eslint-disable-line react-hooks/exhaustive-deps
+  }), [title, series.length, a, b, cols.join("|"), means.join("|"), ink]); // eslint-disable-line react-hooks/exhaustive-deps
   if (!list.length) return <div className="muted">No cases in this project.</div>;
 
   return (

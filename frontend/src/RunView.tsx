@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { api, cachedRuns, cachedTasks, RUNS_CHANGED, type Job, type Param, type Project, type TaskDef } from "./api";
+import { api, cachedRuns, cachedTasks, caseName, RUNS_CHANGED, type Job, type Param, type Project, type TaskDef } from "./api";
 import { useUser } from "./user";
 import { usePageVisible } from "./visible";
 
@@ -98,6 +98,7 @@ export default function RunView({ project, onSubmitted }: {
       {showList ? (
         <>
           <h2>Calculations</h2>
+          <RunScope project={project} included={included} />
           {error && <div className="error">{error}</div>}
           {!tasks.length && !error && <div className="muted">Loading...</div>}
           {tasks.length > 0 && <div className="tablewrap">
@@ -133,6 +134,7 @@ export default function RunView({ project, onSubmitted }: {
         {task && (
           <>
             <h2>{task.label} <span className="tag">{(task.group ?? "addon") === "base" ? "base" : "add-on"}</span></h2>
+            <RunScope project={project} included={included} />
             <p className="muted">{task.description}</p>
             {(task.group ?? "addon") !== "base" && missingBase.length > 0 && (
               <div className="note small" title={missingBase.map((c) => c.id).join("\n")}>
@@ -168,13 +170,6 @@ export default function RunView({ project, onSubmitted }: {
                 </div>
               </fieldset>
             ))}
-            <div className="card">
-              <b>{included.length}</b> included {included.length === 1 ? "case" : "cases"}{task.per_case ? ", run one after another" : ""}:
-              <div className="small mono muted">{included.map((c) => c.id).join(", ") || "none: include cases on the Cases tab first"}</div>
-              {project.ref_case && <div className="small">reference case: <span className="mono">{project.ref_case}</span></div>}
-              <div className="small muted">Outputs go to the project folder; case folders are only read.
-                {me.user ? <> The job runs as and is recorded for <b>{me.user}</b>.</> : <> <b>Guests cannot start jobs:</b> log in with your server account (header).</>}</div>
-            </div>
             {error && <div className="error">{error}</div>}
             <div className="row">
               <label>Job name <input className="wide" value={name} onChange={(e) => setName(e.target.value)}
@@ -183,13 +178,48 @@ export default function RunView({ project, onSubmitted }: {
             <button className="primary big" disabled={busy || !included.length || !me.user || noneFit} onClick={submit}
                     title={!me.user ? "log in to run calculations" : !included.length ? "include at least one case on the Cases tab"
                       : noneFit ? `none of the selected cases uses ${req?.what}` : undefined}>
-              {busy ? "Submitting..." : "Run"}
+              {busy ? "Submitting..." : `Run on ${included.length} ${included.length === 1 ? "case" : "cases"}`}
             </button>
+            {task.per_case && <span className="small muted">Cases run one after another.</span>}
+            <div className="small muted run-output-note">Outputs go to the project folder; case folders are only read.
+              {me.user ? <> The job runs as and is recorded for <b>{me.user}</b>.</> : <> <b>Guests cannot start jobs:</b> log in with your server account (header).</>}</div>
           </>
         )}
         </>
       )}
     </div>
+  );
+}
+
+function RunScope({ project, included }: { project: Project; included: Project["cases"] }) {
+  const visible = included.slice(0, 6);
+  const remaining = included.slice(6);
+  const caseChips = (cases: Project["cases"]) => cases.map((c) => (
+    <span key={c.id} className="chip" title={c.id}>{caseName(project, c.id)}</span>
+  ));
+  return (
+    <section className={`run-scope${included.length ? "" : " empty"}`} aria-live="polite">
+      <div className="run-scope-head">
+        <b>Cases calculations will run on</b>
+        <span className="run-scope-count">{included.length} selected</span>
+      </div>
+      {included.length ? (
+        <>
+          <div className="chips" aria-label="Selected cases">{caseChips(visible)}</div>
+          {remaining.length > 0 && (
+            <details className="run-scope-more">
+              <summary>Show remaining {remaining.length} selected cases</summary>
+              <div className="chips">{caseChips(remaining)}</div>
+            </details>
+          )}
+          {project.ref_case && (
+            <div className="small run-scope-ref">Reference case for comparisons: <span className="mono">{caseName(project, project.ref_case)}</span></div>
+          )}
+        </>
+      ) : (
+        <div>No cases are selected. Select cases on the Cases tab before running a calculation.</div>
+      )}
+    </section>
   );
 }
 

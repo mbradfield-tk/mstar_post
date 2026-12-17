@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react"
 import type Plotly from "plotly.js-dist-min";
 import { api, caseName, download, fmt, toCsv, type CsvTable, type Project, type Run } from "./api";
 import Plot from "./Plot";
+import { NEUTRAL } from "./palette";
 import { caseColor, type PlotStyle } from "./PlotStyle";
 import { fmtPct, pct, PCT_HELP, runStamp, selectedCaseIds } from "./results";
 import { FEW_FRAMES, fmtG, groupedLimits, loadZonerCases, loadZoneSlice, loadZoneSliceMetas, SOURCE_LABEL, turboScale, zoneColors, zoneKey, zonerRuns,
@@ -108,7 +109,7 @@ export default function ZonesPlot({ project, style, active, refCase }: {
   }, [zcases, variable, excluded, selCases, caseIds]); // eslint-disable-line react-hooks/exhaustive-deps
   const aliases = JSON.stringify(project.aliases ?? {});
   const names = useMemo(() => new Map(sel.map((z) => [z.caseId, caseName(project, z.caseId)])), [sel, aliases]); // eslint-disable-line react-hooks/exhaustive-deps
-  const colors = useMemo(() => new Map(sel.map((z) => [z.caseId, caseColor(style, z.caseId, project.cases.findIndex((c) => c.id === z.caseId))])),
+  const colors = useMemo(() => new Map(sel.map((z) => [z.caseId, caseColor(style, z.caseId)])),
     [sel, style, caseIds]); // eslint-disable-line react-hooks/exhaustive-deps
   const shown: Shown = useMemo(() => ({ sel, names, colors }), [sel, names, colors]);
   // what the shown cases were analysed from: different sources, or an average over few frames, are not comparable
@@ -490,7 +491,7 @@ function Diagnostics({ project, shown: { sel, names, colors }, style, variable, 
       for (const c of z.classes) {
         if (c.upper !== null && Number.isFinite(c.upper))
           data.push({ type: "scatter", mode: "lines", x: [c.upper, c.upper], y: [0, ymax], xaxis: `x${ax}`, yaxis: `y${ax}`,
-                      line: { color: "#888", dash: "dash", width: 1 }, hovertemplate: `boundary %{x:.4g}<extra></extra>` } as Plotly.Data);
+                      line: { color: NEUTRAL, dash: "dash", width: 1 }, hovertemplate: `boundary %{x:.4g}<extra></extra>` } as Plotly.Data);
         data.push({ type: "scatter", mode: "lines", x: [c.mean, c.mean], y: [0, ymax], xaxis: `x${ax}`, yaxis: `y${ax}`,
                     line: { color: zcol.get(zKey(z))?.get(c.id), dash: "dot", width: 1.5 }, hovertemplate: `${shortZone(c.label)} mean %{x:.4g}<extra></extra>` } as Plotly.Data);
       }

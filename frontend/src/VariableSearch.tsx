@@ -159,7 +159,7 @@ function HitView({ project, hit, style, refCase, onClose }: {
   const [bars, setBars] = useState<{ id: string; v: number | null; std?: number | null }[] | null>(null);
   const [xTitle, setXTitle] = useState("Time [s]");
   const [error, setError] = useState<string | null>(null);
-  const color = (id: string) => caseColor(style, id, project.cases.findIndex((c) => c.id === id));
+  const color = (id: string) => caseColor(style, id);
   const runPath = hit.run ? `${hit.run.path}/` : "";
 
   useEffect(() => {
@@ -238,7 +238,7 @@ function HitView({ project, hit, style, refCase, onClose }: {
     type: "bar", x: sorted.map((b) => caseName(project, b.id)), y: sorted.map((b) => b.v),
     error_y: sorted.some((b) => b.std) ? { type: "data", array: sorted.map((b) => b.std ?? 0), visible: true } : undefined,
     marker: { color: style.barsByCase ? sorted.map((b) => color(b.id)) : style.barColor,
-              line: { color: "#000", width: sorted.map((b) => (b.id === refCase ? 2 : 0)) } },
+              line: { color: style.ink, width: sorted.map((b) => (b.id === refCase ? 2 : 0)) } },
     hovertemplate: "%{x}: %{y:.5g}<extra></extra>",
   }] : []), [sorted, style, refCase, project]); // eslint-disable-line react-hooks/exhaustive-deps
   const barLayout = useMemo(() => ({ title: { text: title, font: { size: 13 } }, margin: { t: 50, b: 110, l: 70, r: 20 } }), [title]);

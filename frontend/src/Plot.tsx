@@ -1,5 +1,6 @@
 import Plotly from "plotly.js-dist-min";
 import { useCallback, useContext, useEffect, useMemo, useRef } from "react";
+import { paletteColors } from "./palette";
 import { styleLayout, type PlotStyle } from "./PlotStyle";
 import { ThemeContext } from "./theme";
 
@@ -8,10 +9,12 @@ const THEMES = {
   light: { bg: "#ffffff", text: "#1f2937", grid: "#e5e7eb", line: "#9ca3af", modebar: "#6b7280" },
 };
 
-// Background, text and axis colors of the theme merged into the layout.
-function themed(lay: Record<string, unknown>, theme: keyof typeof THEMES) {
+// Background, text and axis colors of the theme merged into the layout; traces without a color of
+// their own take the palette of the style (the default palette without one) for that background.
+function themed(lay: Record<string, unknown>, theme: keyof typeof THEMES, palette?: string) {
   const c = THEMES[theme];
   const out: Record<string, unknown> = {
+    colorway: paletteColors(palette, theme === "dark"),
     ...lay, paper_bgcolor: c.bg, plot_bgcolor: c.bg,
     font: { ...(lay.font as object ?? {}), color: c.text },
     legend: { bgcolor: "rgba(0,0,0,0)", ...(lay.legend as object ?? {}) },
@@ -80,7 +83,7 @@ export default function Plot({ data, layout, height = 420, exportName = "plot", 
     if (!el) return;
     const base = (layout ?? {}) as Record<string, unknown>;
     const nLegend = (data as Record<string, unknown>[]).filter((tr) => tr.showlegend !== false).length;
-    const lay = themed(flatRanges(spans, style ? styleLayout(style, base, nLegend) : base), theme) as Partial<Plotly.Layout>;
+    const lay = themed(flatRanges(spans, style ? styleLayout(style, base, nLegend) : base), theme, style?.palette) as Partial<Plotly.Layout>;
     Plotly.react(el, data, { margin: { t: 40, r: 20, b: 50, l: 70 }, height, autosize: true, ...lay }, config);
   };
   const drawNow = useRef(draw);

@@ -8,6 +8,7 @@ import { useDialog } from "./Dialog";
 import DispersionScaling from "./DispersionScaling";
 import ErrorBoundary from "./ErrorBoundary";
 import Plot from "./Plot";
+import { BAR, BAR_PCT, DIVERGING, NEUTRAL, rgbOf } from "./palette";
 import { caseColor, PlotStyleEditor, usePlotStyle, type PlotStyle } from "./PlotStyle";
 import StatsSeries, { useDebounced } from "./StatsSeries";
 import VariableSearch from "./VariableSearch";
@@ -31,8 +32,8 @@ const MODE_HELP: Record<Mode, string> = {
   scatter: "one mean against another across cases, with a power-law fit",
   detail: "every mean of one case against the reference case",
   zones: "CFD zoner results compared across cases: zone maps side by side, zone and heterogeneity bars, exposure curves",
-  dispk: "liquid-liquid dispersion: interfacial area corrected for incomplete dispersion (Estimate A from S, Estimate B from a_ss dx) "
-    + "and the k_c / k_d corrections, as hold-time and reaction-rate factors against the reference case",
+  dispk: "liquid-liquid dispersion: interfacial area corrected for incomplete dispersion (Estimate A from S, Estimate B from a_ss dx) or as resolved by the CFD, "
+    + "and the k_c / k_d corrections, as hold-time and reaction-rate factors against the reference case, and the agitator speed that matches it",
 };
 
 export default function PlotsView({ project, onProjectChange, active, onReset }: {
@@ -60,7 +61,6 @@ export default function PlotsView({ project, onProjectChange, active, onReset }:
     const id = requestAnimationFrame(() => window.dispatchEvent(new Event("resize")));
     return () => cancelAnimationFrame(id);
   }, [mode]);
-  const [style, setStyle] = usePlotStyle(project.id);
   const ui = useDialog();
   const refKey = `mstar_post.plotref.${project.id}`;
   // Plots-only reference for % differences. Only a choice made here is saved: without one (or when
@@ -70,6 +70,7 @@ export default function PlotsView({ project, onProjectChange, active, onReset }:
     return s && s !== project.ref_case ? s : null;
   });
   const ref = refPick && project.cases.some((c) => c.id === refPick) ? refPick : project.ref_case ?? project.cases[0]?.id ?? "";
+  const [style, setStyle] = usePlotStyle(project, ref);
   const pickRef = (id: string) => {
     const own = id !== project.ref_case;  // choosing the project reference means "follow the project" again
     setRefPick(own ? id : null);
@@ -122,7 +123,6 @@ export default function PlotsView({ project, onProjectChange, active, onReset }:
   );
 }
 
-const caseIndex = (p: Project, id: string) => p.cases.findIndex((c) => c.id === id);
 const sameRuns = (a: Run[], b: Run[]) => JSON.stringify(a) === JSON.stringify(b);
 const pctDiff = pct;  // the app's one "% vs ref": (value - ref) / ref x 100, see results.ts
 
@@ -364,7 +364,7 @@ function SeriesPlot({ project, style, active, refCase, panelsRev }: {
   // The figure is rebuilt only when its inputs change: renders for other state of this view (the
   // statistics requests below, file lists) must not make Plot redraw every trace.
   const { traces, layout } = useMemo(() => {
-  const colorOf = (id: string) => caseColor(style, id, caseIndex(project, id));
+  const colorOf = (id: string) => caseColor(style, id);
   const gap = n > 1 ? 0.06 / Math.max(1, n - 1) + 0.02 : 0;
   const traces: Plotly.Data[] = [];
   const layout: Record<string, unknown> = {};
@@ -406,7 +406,7 @@ function SeriesPlot({ project, style, active, refCase, panelsRev }: {
   }, [panels, cache, hidden, refCase, style, project]); // eslint-disable-line react-hooks/exhaustive-deps
   const plotLayout = useMemo(() => ({
     ...layout, xaxis: { title: { text: "Time [s]" }, anchor: yName(n - 1) as Plotly.AxisName },
-    shapes: (tss === "" ? [] : [{ type: "line", x0: tss, x1: tss, yref: "paper", y0: 0, y1: 1, line: { dash: "dash", color: "green" } }]) as Partial<Plotly.Shape>[],
+    shapes: (tss === "" ? [] : [{ type: "line", x0: tss, x1: tss, yref: "paper", y0: 0, y1: 1, line: { dash: "dash", color: NEUTRAL } }]) as Partial<Plotly.Shape>[],
     legend: { orientation: "h" as const, y: 1.0, yanchor: "bottom" as const }, margin: { t: 50, r: 20, b: 50, l: 80 },
   }), [layout, n, tss]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -756,7 +756,7 @@ function MeansPlots({ project, view, style, active, refCase }: {
   const refVal = (c: string) => tbl?.refVals.get(c);
   const aliases = JSON.stringify(project.aliases ?? {});
   const names = useMemo(() => cases.map((c) => caseName(project, c)), [tbl, aliases]); // eslint-disable-line react-hooks/exhaustive-deps
-  const colors = useMemo(() => cases.map((id) => caseColor(style, id, caseIndex(project, id))), [tbl, style, caseIds]); // eslint-disable-line react-hooks/exhaustive-deps
+  const colors = useMemo(() => cases.map((id) => caseColor(style, id)), [tbl, style, caseIds]); // eslint-disable-line react-hooks/exhaustive-deps
   const refName = caseName(project, refCase);
   // x and y of the trend: the saved choice if it is a numeric column, else a sensible numeric default
   // (the first column of a table can be text, e.g. the variable name of the zoner summary)
@@ -784,7 +784,7 @@ function MeansPlots({ project, view, style, active, refCase }: {
     if (!heat || !sel.length || !tbl) return null;
     const p = sel.map((s) => (tbl.cols.get(s) ?? []).map((v) => pctDiff(v, tbl.refVals.get(s))));
     return {
-      data: [{ type: "heatmap", x: names, y: sel, zmid: 0, colorscale: "RdBu", reversescale: true, z: p,
+      data: [{ type: "heatmap", x: names, y: sel, zmid: 0, colorscale: DIVERGING, z: p,
                text: p.map((row) => row.map((v) => (v === null ? "" : `${v.toFixed(1)}%`))),
                texttemplate: "%{text}", hovertemplate: "%{y}<br>%{x}: %{z:.3g}%<extra></extra>",
                colorbar: { title: { text: `% vs ${refName}` } } } as unknown as Plotly.Data],
@@ -924,7 +924,7 @@ const MeanBars = memo(function MeanBars({ col, names, ys, refV, colors, refIdx, 
     // offsetgroup: with the values on y and the % on y2 the two bars of a case stand side by side
     // (bars on different axes are not grouped by Plotly otherwise: they would cover each other)
     const valTrace = { type: "bar", x: names, y, name: "value", offsetgroup: "value", marker: {
-      color: colors ?? style.barColor, line: { color: "#000", width: names.map((_, i) => (i === refIdx ? 2 : 0)) } } } as Plotly.Data;
+      color: colors ?? style.barColor, line: { color: style.ink, width: names.map((_, i) => (i === refIdx ? 2 : 0)) } } } as Plotly.Data;
     const pctTrace = { type: "bar", x: names, y: y.map((v) => pctDiff(v, refV)), name: `% vs ${refName}`, offsetgroup: "pct",
       yaxis: pctMode === "both" ? "y2" : "y", marker: { color: style.pctColor } } as Plotly.Data;
     return {
@@ -936,7 +936,7 @@ const MeanBars = memo(function MeanBars({ col, names, ys, refV, colors, refIdx, 
         legend: { orientation: "h", y: 1.12 }, margin: { t: 60, b: 110, l: 70, r: 60 },
       } as Partial<Plotly.Layout>,
     };
-  }, [col, names, ys, refV, colors, refIdx, pctMode, refName, style.barColor, style.pctColor]);
+  }, [col, names, ys, refV, colors, refIdx, pctMode, refName, style.barColor, style.pctColor, style.ink]);
   return <Plot exportName={col} style={style} height={Math.round(340 * style.heightScale)} data={fig.data} layout={fig.layout} />;
 });
 
@@ -1042,7 +1042,7 @@ function CaseDetail({ project, merged, cases, allCases, numeric, refCase, style,
     const nPct = rows.filter((x) => x.pct !== null).length;
     const fig = top.length ? {
       data: [{ type: "bar", orientation: "h", y: top.map((x) => x.c), x: top.map((x) => x.pct),
-               marker: { color: top.map((x) => ((x.pct ?? 0) >= 0 ? "#c0504d" : "#4f81bd")) },
+               marker: { color: top.map((x) => ((x.pct ?? 0) >= 0 ? BAR : BAR_PCT)) },
                hovertemplate: "%{y}: %{x:.3g}%<extra></extra>" }] as Plotly.Data[],
       layout: {
         title: { text: `${fName}: % difference vs ${rName}${nPct > top.length ? ` (largest ${top.length} of ${nPct})` : ""}` },
@@ -1083,7 +1083,7 @@ function CaseDetail({ project, merged, cases, allCases, numeric, refCase, style,
           <tbody>{rows.map((x) => (
             <tr key={x.c}><td>{x.c}</td><td className="num">{fmt(x.v)}</td><td className="num">{fmt(x.r)}</td>
               <td className="num" style={{ background: x.pct === null ? undefined
-                : `rgba(${x.pct >= 0 ? "220,90,70" : "70,130,220"},${Math.min(1, Math.abs(x.pct) / 50) * 0.45})` }}>{fmt(x.pct)}</td>
+                : `rgba(${rgbOf(x.pct >= 0 ? BAR : BAR_PCT)},${Math.min(1, Math.abs(x.pct) / 50) * 0.45})` }}>{fmt(x.pct)}</td>
               <td className="num">{x.rank === null ? "" : `${x.rank} / ${x.n}`}</td>
               <td className="num">{fmt(x.min)}</td><td className="num">{fmt(x.max)}</td><td className="num">{fmt(x.mean)}</td>
               <td className="num">{fmt(x.z)}</td></tr>))}</tbody>
