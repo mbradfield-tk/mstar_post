@@ -37,6 +37,19 @@ def list_jobs(project: str | None = None) -> list[dict]:
     return jobs.list_jobs(project)
 
 
+@router.get("/jobs/progress")
+def jobs_progress(project: str | None = None) -> dict:
+    """How far the queued and running jobs are: {job id: {fraction, eta_s, stage, detail}}
+    (a job whose script reports nothing and has a single step is left out)."""
+    out = {}
+    for j in jobs.list_jobs(project):
+        if j["status"] in ("queued", "running"):
+            s = jobs.progress_summary(j)
+            if s is not None:
+                out[j["id"]] = s
+    return out
+
+
 def _job(jid: str) -> dict:
     j = jobs.get_job(jid)
     if j is None:
@@ -47,6 +60,23 @@ def _job(jid: str) -> dict:
 @router.get("/jobs/{jid}")
 def get_job(jid: str) -> dict:
     return _job(jid)
+
+
+@router.get("/jobs/{jid}/progress")
+def job_progress(jid: str) -> dict:
+    """The stages of a job as its script reports them (<run dir>/progress.json), or
+    progress: null when it reports nothing; the Jobs tab then shows the job's steps."""
+    j = _job(jid)
+    d = jobs.read_progress(j)
+    if d is not None and j["status"] not in ("queued", "running") and d.get("state") == "running":
+        # the script was stopped before it could say so: its open stage ended with the job
+        end = j["status"] if j["status"] in ("failed", "cancelled") else "done"
+        d["state"], d["eta_s"] = end, None
+        for s in d["stages"]:
+            if s.get("status") == "running":
+                s["status"], s["finished"] = end, j.get("finished_at")
+    return {"id": jid, "status": j["status"], "step": j["step"], "steps": len(j["commands"]),
+            "progress": d}
 
 
 @router.post("/jobs/{jid}/cancel")

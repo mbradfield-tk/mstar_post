@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { caseName, download, fmt, toCsv, type Project, type Run, type TaskDef } from "./api";
-import { COND, condOf, fmtPct, loadRunResults, meansFilesOf, pct, PCT_HELP, pickMetrics, runStamp, type RunResults } from "./results";
+import { COND, condOf, REACTOR, fmtPct, loadRunResults, meansFilesOf, pct, PCT_HELP, pickMetrics, runStamp, type RunResults } from "./results";
 
 const dur = (a: number | null, b: number | null) => {
   if (!a || !b) return "";
@@ -36,6 +36,8 @@ export default function RunSummary({ project, run, task, onOpenFile }: {
   const ordered = caseIds.filter((c) => rows.has(c));
   const refRow = ref ? rows.get(ref) : undefined;
   const cond = (c: string, key: string) => condOf(project, c, key);
+  // the reactor the case was run as (recorded with the job), else the one it has now
+  const reactorOf = (c: string) => (run.params?.reactors as Record<string, string> | undefined)?.[c] ?? cond(c, REACTOR) ?? "";
   const condCols = COND.filter((k) => ordered.some((c) => cond(c, k.key) !== null));
 
   // non-default settings (list parameters are stored as arrays, their defaults as text: compare both as text)
@@ -90,8 +92,8 @@ export default function RunSummary({ project, run, task, onOpenFile }: {
             {caseIds.map((c) => (
               <span key={c} className={`chip${c === ref ? " ref" : ""}${project.cases.some((x) => x.id === c) ? "" : " gone"}`}
                     title={c === ref ? `${c} (reference case)` : c}>{caseName(project, c)}{c === ref ? " (ref)" : ""}
-                {(cond(c, "Volume [L]") !== null || cond(c, "Agitator speed [rpm]") !== null) && <span className="muted small">
-                  {" "}{[cond(c, "Volume [L]") !== null ? `${fmt(cond(c, "Volume [L]"), 3)} L` : "", cond(c, "Agitator speed [rpm]") !== null ? `${fmt(cond(c, "Agitator speed [rpm]"), 4)} rpm` : ""].filter(Boolean).join(", ")}</span>}</span>))}
+                {(reactorOf(c) || cond(c, "Volume [L]") !== null || cond(c, "Agitator speed [rpm]") !== null) && <span className="muted small">
+                  {" "}{[reactorOf(c), cond(c, "Volume [L]") !== null ? `${fmt(cond(c, "Volume [L]"), 3)} L` : "", cond(c, "Agitator speed [rpm]") !== null ? `${fmt(cond(c, "Agitator speed [rpm]"), 4)} rpm` : ""].filter(Boolean).join(", ")}</span>}</span>))}
           </div>
           {multi && <div className="small muted" style={{ marginTop: 6 }}>
             {ref ? <>Differences are relative to the reference case <b>{caseName(project, ref)}</b>.</>
@@ -121,7 +123,7 @@ export default function RunSummary({ project, run, task, onOpenFile }: {
             <table className="grid">
               <thead><tr>
                 <th>case</th>
-                {condCols.map((k, i) => <th key={k.key} className={i === condCols.length - 1 ? "cond" : ""} title={`${k.key} (from input.xml)`}>{k.label}<span className="muted"> [{k.unit}]</span></th>)}
+                {condCols.map((k, i) => <th key={k.key} className={i === condCols.length - 1 ? "cond" : ""} title={k.unit ? `${k.key} (from input.xml)` : "the reactor named for the case on the Run tab"}>{k.label}{k.unit && <span className="muted"> [{k.unit}]</span>}</th>)}
                 {metrics.map((m) => <th key={m.col} title={`${m.col}\nfrom ${m.source}`}>{m.label}{m.unit && <span className="muted"> [{m.unit}]</span>}</th>)}
               </tr></thead>
               <tbody>
@@ -130,7 +132,7 @@ export default function RunSummary({ project, run, task, onOpenFile }: {
                   return (
                     <tr key={c} className={c === ref ? "refrow" : ""}>
                       <td className="mono" title={c}>{caseName(project, c)}</td>
-                      {condCols.map((k, i) => <td key={k.key} className={`num${i === condCols.length - 1 ? " cond" : ""}`}>{fmt(cond(c, k.key))}</td>)}
+                      {condCols.map((k, i) => <td key={k.key} className={`${k.unit ? "num" : "nowrap"}${i === condCols.length - 1 ? " cond" : ""}`}>{fmt(cond(c, k.key))}</td>)}
                       {metrics.map((m) => {
                         const v = row[m.col] ?? null;
                         const p = showPct && refRow && c !== ref ? pct(v, refRow[m.col] ?? null) : null;

@@ -167,7 +167,8 @@ function Session({ theme, setTheme }: { theme: Theme; setTheme: (t: Theme) => vo
   }, [projectId, inViewer]);
 
   const onSubmitted = useEvent((j: Job) => {
-    setJob(j.id);
+    // one job per case: show the list with all of them, else the job itself
+    setJob(j.batch && j.batch.length > 1 ? null : j.id);
     go("Jobs");
   });
   const openResults = useEvent(() => { setRun(null); go("Results"); });
@@ -279,7 +280,7 @@ function Session({ theme, setTheme }: { theme: Theme; setTheme: (t: Theme) => vo
             <Pane key={`${t}|${project.id}|${resets[t] ?? 0}`} label={t} show={on(t)}>{el}</Pane>);
           return <>
             {pane("Cases", <CasesView project={project} onChange={changeProject} active={on("Cases")} />)}
-            {pane("Run", <RunPane project={project} onSubmitted={onSubmitted} />)}
+            {pane("Run", <RunPane project={project} onSubmitted={onSubmitted} onProject={changeProject} />)}
             {pane("Jobs", <JobsView project={project.id} selected={job} onSelect={setJob} owner={project.owner}
               onOpenResults={openResults} active={on("Jobs")} />)}
             {pane("Results", <ResultsView project={project} runName={run} onRunChange={setRun}

@@ -11,6 +11,8 @@ import TaskComparison from "./TaskComparison";
 import AllResults from "./AllResults";
 import CaseSelect from "./CaseSelect";
 import DispersionScaling from "./DispersionScaling";
+import PimcResults, { pimcExport, PimcZip } from "./PimcResults";
+import RunImages, { resultImages } from "./RunImages";
 import { usePlotStyle } from "./PlotStyle";
 import { clearResultsCache, fileForCases, runHasCases, runStamp, selectedCaseIds } from "./results";
 import { clearZonerCache } from "./zoner";
@@ -23,14 +25,23 @@ const canonBody = (s: string) => s.replace(/Moving[ _]Body|(?<![A-Za-z])agitator
 
 // Prefer the cross-case means table when a run is opened.
 const PREFERRED = ["batch_summary_means.csv", "stats_summary_means.csv"];
-type Section = "overview" | "all" | "files" | "series";
+type Section = "overview" | "all" | "files" | "series" | "pimc" | "images";
+// runs that wrote images (field sections, time series, summary table): kept when the VTK output is deleted
+const IMAGES_SECTION: [Section, string, string] =
+  ["images", "Images", "field sections, key variables over time and the table of their steady means: the figures the run wrote"];
+// PIMC workflow runs only: the compartments with their volumes, dissipation and exchange flows
+const PIMC_TASK = "pimc";
+const PIMC_SECTION: [Section, string, string] =
+  ["pimc", "Compartments", "the five compartments on the tank section, their volumes, mean dissipation, exchange flows and the files for the population balance model"];
 const SECTIONS: [Section, string, string][] = [
   ["overview", "Overview", "what was run, which cases were compared and the key results"],
   ["all", "All results", "pick any steady-state mean: M-Star Stats variables, summary means and derived values per case"],
   ["files", "Files", "every table (and legacy HTML plot or image) of the run"],
   ["series", "Case time series", "any variable of one case over time"],
 ];
-type CmpSection = "key" | "all" | "series" | "scale";
+type CmpSection = "key" | "all" | "series" | "scale" | "images";
+const CMP_IMAGES: [CmpSection, string, string] =
+  ["images", "Images", "the figures of every case side by side (field sections, time series), per case from its newest run"];
 const CMP_SECTIONS: [CmpSection, string, string][] = [
   ["key", "Key results", "the headline metrics of every case, merged over all runs of this job type"],
   ["all", "All results", "pick any steady-state mean across all cases: M-Star Stats variables, summary means and derived values"],
@@ -74,12 +85,17 @@ export default function ResultsView({ project, runName, onRunChange, onProjectCh
   const runCases = Array.isArray(runIds) ? project.cases.filter((c) => runIds.includes(c.id)) : [];
   const openFile = (f: string) => { setFile(f); setSection("files"); };
   const openRun = (name: string) => { setCompareTask(null); onRunChange(name); };
-  const cmpSections = compareTask === SCALE_TASK ? [...CMP_SECTIONS, SCALE_SECTION] : CMP_SECTIONS;
-  const cmpShown = cmpSections.some(([k]) => k === cmpSection) ? cmpSection : "key";  // "scale" only exists for dispersion
+  const runImages = run ? resultImages(run).filter((f) => fileForCases(project, f, selIds)).length : 0;
+  const sections = [SECTIONS[0], ...(run?.task === PIMC_TASK ? [PIMC_SECTION] : []), ...(runImages ? [IMAGES_SECTION] : []), ...SECTIONS.slice(1)];
+  const shown: Section = sections.some(([k]) => k === section) ? section : "overview";  // "pimc" and "images" only exist for runs that have them
   const refCase = project.ref_case && project.cases.some((c) => c.id === project.ref_case) ? project.ref_case : project.cases[0]?.id ?? "";
   const [plotStyle] = usePlotStyle(project, refCase);
   const taskLabel = (id: string | null) => tasks.find((t) => t.id === id)?.label ?? id ?? "unknown job type";
   const byTask = shownRuns.reduce((m, r) => m.set(r.task ?? "", [...(m.get(r.task ?? "") ?? []), r]), new Map<string, Run[]>());
+  const cmpDone = (compareTask !== null ? byTask.get(compareTask) ?? [] : []).filter((r) => r.status === "done" || r.status === "unknown");
+  const cmpSections = [...CMP_SECTIONS, ...(cmpDone.some((r) => resultImages(r).length > 0) ? [CMP_IMAGES] : []),
+                       ...(compareTask === SCALE_TASK ? [SCALE_SECTION] : [])];
+  const cmpShown = cmpSections.some(([k]) => k === cmpSection) ? cmpSection : "key";  // "scale" only exists for dispersion, "images" with images
 
   useEffect(() => { api.tasks().then(setTasks).catch(() => undefined); }, []);
 
@@ -206,7 +222,8 @@ export default function ResultsView({ project, runName, onRunChange, onProjectCh
             <h3>Files</h3>
             {[...group(runFiles)].map(([d, fs]) => (
               <details key={d} open={d === "(run)"}>
-                <summary className="small mono">{d === "(run)" ? "run folder" : caseName(project, d)}</summary>
+                <summary className="small mono">{d === "(run)" ? "run folder" : d === "images" ? "run folder / images"
+                  : d.endsWith("/images") ? `${caseName(project, d.slice(0, -7))} / images` : caseName(project, d)}</summary>
                 <ul className="filelist">
                   {fs.map((f) => (
                     <li key={f} className={f === file && section === "files" ? "active" : ""} onClick={() => openFile(f)}>
@@ -225,6 +242,11 @@ export default function ResultsView({ project, runName, onRunChange, onProjectCh
           <>
             <div className="row">
               <h2 className="grow plain">{taskLabel(compareTask)} <span className="muted">across the project</span></h2>
+              {compareTask === PIMC_TASK && (() => {
+                const ex = pimcExport(byTask.get(compareTask) ?? []);
+                return <PimcZip project={project} runs={ex.names}
+                                label={`Download JSON files and figures of ${ex.cases === 1 ? "one case" : `${ex.cases} cases`} (.zip)`} />;
+              })()}
             </div>
             <div className="row section-bar">
               <span className="seg">
@@ -235,6 +257,10 @@ export default function ResultsView({ project, runName, onRunChange, onProjectCh
             </div>
             {cmpShown === "scale" && (
               <DispersionScaling key={rev} project={project} style={plotStyle} active={active} refCase={refCase} />)}
+            {cmpShown === "images" && (
+              <div className="card">
+                <RunImages key={`${compareTask}|${rev}`} project={project} runs={cmpDone} cases={selIds} storeKey={`task.${compareTask}`} />
+              </div>)}
             {cmpShown === "key" && (
               <TaskComparison key={`${compareTask}|${rev}`} project={project} task={tasks.find((t) => t.id === compareTask)}
                               runs={byTask.get(compareTask) ?? []} onOpenRun={openRun} />)}
@@ -265,15 +291,35 @@ export default function ResultsView({ project, runName, onRunChange, onProjectCh
             </div>
             <div className="row section-bar">
               <span className="seg">
-                {SECTIONS.map(([k, label, help]) => (
-                  <button key={k} className={section === k ? "primary" : ""} title={help} onClick={() => setSection(k)}>{label}</button>))}
+                {sections.map(([k, label, help]) => (
+                  <button key={k} className={shown === k ? "primary" : ""} title={help} onClick={() => setSection(k)}>{label}</button>))}
               </span>
-              <span className="small muted">{SECTIONS.find(([k]) => k === section)?.[2]}</span>
+              <span className="small muted">{sections.find(([k]) => k === shown)?.[2]}</span>
             </div>
 
-            {section === "overview" && (
+            {shown === "pimc" && <PimcResults key={`${run.name}|${rev}`} project={project} run={run} />}
+
+            {shown === "images" && (
+              <div className="card">
+                <RunImages key={`${run.name}|${rev}`} project={project} runs={[run]} cases={selIds} storeKey={`run.${run.task ?? "x"}`} />
+              </div>)}
+
+            {shown === "overview" && (
               <>
                 <RunSummary key={rev} project={project} run={run} task={tasks.find((t) => t.id === run.task)} onOpenFile={openFile} />
+                {run.task === PIMC_TASK && (
+                  <div className="card small">
+                    <b>Compartments:</b> the compartment map, volumes, mean dissipation and exchange flows of this case, with the
+                    flow_matrices.json for the population balance model. <a onClick={() => setSection("pimc")}>Open compartments</a>
+                  </div>
+                )}
+                {runImages > 0 && (
+                  <div className="card small">
+                    <b>Images:</b> {runImages} figure{runImages === 1 ? "" : "s"} written by this run (sections of the Volume fields through the
+                    middle of the vessel, variables over time with the table of their steady means). They stay with the run when the VTK
+                    output of the cases is deleted. <a onClick={() => setSection("images")}>Open images</a>
+                  </div>
+                )}
                 {run.task === SCALE_TASK && (
                   <div className="card small">
                     <b>Against the reference case:</b> the interfacial-area and transfer-coefficient ratios, the hold-time factor and the agitator
@@ -295,13 +341,13 @@ export default function ResultsView({ project, runName, onRunChange, onProjectCh
               </>
             )}
 
-            {section === "all" && (
+            {shown === "all" && (
               <div className="card">
                 <AllResults key={`${run.name}|${rev}`} project={project} runs={[run]} storeKey={`run.${run.task ?? "x"}`} />
               </div>
             )}
 
-            {section === "series" && (
+            {shown === "series" && (
               <div className="card">
                 <StatsSeries project={project} active={active} style={plotStyle} onSelect={(caseId, f, src) => setSeriesSel({ caseId, file: f, src })} />
                 {seriesSel && seriesHtml && (
@@ -312,7 +358,7 @@ export default function ResultsView({ project, runName, onRunChange, onProjectCh
               </div>
             )}
 
-            {section === "files" && (
+            {shown === "files" && (
               <>
                 <div className="row">
                   <h3 className="grow plain">{file ?? "Pick a file on the left"}</h3>

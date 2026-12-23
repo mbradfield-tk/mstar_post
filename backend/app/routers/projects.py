@@ -1,6 +1,7 @@
 """Projects: a source folder of cases, the included subset and all run outputs."""
 from __future__ import annotations
 
+import asyncio
 import csv
 import functools
 import json
@@ -18,7 +19,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
 import numpy as np
 
-from app import cases, config, jobs, solver, tasks
+from app import cases, config, jobs, pimc, reactors, solver, tasks
 from app import caseid
 from app import cases as cases_mod
 from app.auth import Identity, current_user, require_manage, require_user
@@ -27,6 +28,14 @@ from app.routers.fs import _attachment, _Sink
 
 router = APIRouter(prefix="/api/projects", tags=["projects"])
 catalog = APIRouter(prefix="/api/cases", tags=["cases"])
+reactor_list = APIRouter(prefix="/api/reactors", tags=["reactors"])
+
+
+@reactor_list.get("")
+def list_reactors(me: Identity = Depends(require_user)) -> dict:
+    """The reactors a case's reactor is chosen from (the list of the Mixing Lab app), and
+    whether a calculation needs every case to have one."""
+    return {**reactors.catalogue(), "required": config.REQUIRE_REACTOR}
 _ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 
@@ -49,7 +58,7 @@ def all_cases(details: bool = True, me: Identity | None = Depends(current_user))
             r = rows.setdefault(c["uid"], {
                 "uid": c["uid"], "path": c["path"], "stats_dir": c["stats_dir"],
                 "name": Path(c["path"]).name, "id_written": c.get("id_written", False),
-                "missing": not Path(c["path"]).is_dir(), "projects": []})
+                "missing": not Path(c["path"]).is_dir(), "reactor": reactors.of(c["uid"]), "projects": []})
             r["projects"].append({"id": p["id"], "name": p["name"], "case_id": c["id"],
                                   "included": c["included"], "owner": p.get("owner", ""),
                                   "program": p.get("program", ""), "purpose": p.get("purpose", "")})
@@ -119,9 +128,16 @@ class NewProject(BaseModel):
     purpose: str | None = None   # e.g. pipeline, development, reactor characterization
 
 
+class ReactorChoice(BaseModel):
+    id: str | None = None    # a reactor of the Mixing Lab list
+    name: str | None = None  # or a name typed in
+
+
 class ProjectPatch(BaseModel):
     name: str | None = None
     included: dict[str, bool] | None = None
+    # case id -> its reactor (null = none): only the cases named change
+    reactors: dict[str, ReactorChoice | None] | None = None
     ref_case: str | None = None
     notes: str | None = None
     aliases: dict[str, str] | None = None
@@ -171,7 +187,7 @@ def create_project(body: NewProject, me: Identity = Depends(require_user)) -> di
          "program": _meta(body.program), "purpose": _meta(body.purpose)}
     caseid.ensure_uids(p, me.user)
     save(p)
-    return p
+    return _status(p)  # a case folder used before may already have its reactor
 
 
 @router.get("/{pid}")
@@ -190,9 +206,11 @@ def get_project(pid: str, details: bool = True, refresh: bool = False,
 
 
 def _status(p: dict) -> dict:
-    """Copy of p flagging a missing project root and missing case folders (e.g. renamed)."""
+    """Copy of p flagging a missing project root and missing case folders (e.g. renamed),
+    with the reactor of each case (kept per case uid, see app/reactors.py)."""
     return {**p, "root_missing": not Path(p["root"]).is_dir(),
-            "cases": [{**c, "missing": not Path(c["path"]).is_dir()} for c in p["cases"]]}
+            "cases": [{**c, "missing": not Path(c["path"]).is_dir(), "reactor": reactors.of(c.get("uid"))}
+                      for c in p["cases"]]}
 
 
 @router.get("/{pid}/solves")
@@ -250,6 +268,19 @@ def patch_project(pid: str, body: ProjectPatch, me: Identity = Depends(require_u
     for c in p["cases"]:
         if body.included and c["id"] in body.included:
             c["included"] = bool(body.included[c["id"]])
+    if body.reactors is not None:
+        by_id = {c["id"]: c for c in p["cases"]}
+        unknown = [cid for cid in body.reactors if cid not in by_id]
+        if unknown:
+            raise HTTPException(422, f"unknown case: {unknown[0]}")
+        if caseid.ensure_uids(p, me.user):  # the reactor is kept under the case uid
+            save(p)
+        try:
+            changes = {by_id[cid]["uid"]: reactors.choice(r.model_dump() if r else None)
+                       for cid, r in body.reactors.items()}
+        except ValueError as e:
+            raise HTTPException(422, str(e))
+        reactors.assign(changes, me.user)
     save(p)
     return _status(p)
 
@@ -334,22 +365,99 @@ async def run_task(pid: str, body: RunRequest, me: Identity = Depends(require_us
            if (c["id"] in wanted if wanted is not None else c["included"])]
     if not sel:
         raise HTTPException(422, "no cases selected")
+    # every case is run under the name of its reactor (asked for once per case, on the Run tab)
+    sel = [{**c, "reactor": (reactors.of(c.get("uid")) or {}).get("name")} for c in sel]
+    unnamed = [c["id"] for c in sel if not c["reactor"]]
+    if unnamed and config.REQUIRE_REACTOR:
+        raise HTTPException(422, f"{len(unnamed)} of {len(sel)} case(s) have no reactor yet "
+                                 f"({', '.join(unnamed[:3])}{', ...' if len(unnamed) > 3 else ''}): "
+                                 "choose or enter one for each under Reactors on the Run tab")
+    missing = jobs.launcher_missing(task.id, me.user)
+    if missing:
+        raise HTTPException(501, missing)
     prm = tasks.coerce(task, body.params)
+    if task.prepare is not None:  # settings shared by the batch, e.g. its common time point
+        prm = await asyncio.to_thread(task.prepare, p, sel, prm)
+    # one job for all cases, or one per case (they then run side by side)
+    groups = [[c] for c in sel] if task.job_per_case else [sel]
     stamp = time.strftime("%Y%m%d-%H%M%S")
-    run = config.PROJECTS_DIR / pid / "runs" / f"{stamp}_{task.id}"
-    i = 2
-    while run.exists():
-        run, i = run.with_name(f"{stamp}_{task.id}_{i}"), i + 1
-    jobs.make_shared_dir(run)
+    made: list[tuple[Path, list[dict], list[dict]]] = []
     try:
-        cmds = task.build(p, sel, prm, run)
+        for group in groups:
+            run = config.PROJECTS_DIR / pid / "runs" / f"{stamp}_{task.id}"
+            i = 2
+            while run.exists():
+                run, i = run.with_name(f"{stamp}_{task.id}_{i}"), i + 1
+            jobs.make_shared_dir(run)
+            made.append((run, group, []))
+            made[-1][2].extend(task.build(p, group, prm, run))
     except Exception:
-        shutil.rmtree(run, ignore_errors=True)
+        for run, _group, _cmds in made:
+            shutil.rmtree(run, ignore_errors=True)
         raise
-    label = (body.label or "").strip() or tasks.default_label(task, prm, len(sel))
-    label = jobs.unique_label(pid, label)
-    return await jobs.manager.submit(pid, task.id, label, cmds, run,
-                                     {"params": prm, "cases": [c["id"] for c in sel]}, me.user)
+    base = (body.label or "").strip()
+    out = []
+    for run, group, cmds in made:
+        label = tasks.case_label(base or task.label, p, group[0]) if task.job_per_case \
+            else base or tasks.default_label(task, prm, len(group))
+        out.append(await jobs.manager.submit(pid, task.id, jobs.unique_label(pid, label), cmds, run,
+                                             {"params": prm, "cases": [c["id"] for c in group],
+                                              "reactors": {c["id"]: c["reactor"] for c in group if c["reactor"]}},
+                                             me.user))
+    # the reply is the first job; `batch` lists all of them when the task made one per case
+    return {**out[0], "batch": [j["id"] for j in out]} if task.job_per_case else out[0]
+
+
+@router.get("/{pid}/pimc/plan")
+def pimc_plan(pid: str, folder: str | None = None, cases: list[str] | None = Query(None),
+              time: float | None = None) -> dict:
+    """What a PIMC workflow batch would run on: the project's cases directly inside `folder`
+    (default: the folder holding most of the selected cases), per case its solver state,
+    Volume frames, what stops the workflow and what the clean-up would delete, and the time
+    points the ticked cases (`cases`, default the selected ones of the folder, else all)
+    have in common. Read-only."""
+    p = load(pid)
+    folders = pimc.batch_folders(p)
+    root = Path(p["root"])
+    if folder:
+        here = safe_path(folder)
+    elif folders:
+        here = Path(max(folders, key=lambda f: (f["included"], f["cases"]))["path"])
+    else:
+        here = root
+    inside = here == root or root in here.parents
+    members = [c for c in p["cases"] if Path(c["path"]).parent == here]
+    known = {c["path"] for c in p["cases"]}
+    out = {"folder": str(here), "root": str(root), "inside_project": inside, "folders": folders,
+           "unlisted": pimc.unlisted_cases(here, known) if inside and here.is_dir() else [],
+           "max_parallel": config.MAX_PARALLEL_JOBS, "cases": [], "common_times": [], "time": None,
+           "tolerance": None, "problems": []}
+    if not here.is_dir():
+        out["problems"].append("the folder does not exist")
+    elif not inside:
+        out["problems"].append(f"the folder is outside the project folder {root}")
+    elif not members:
+        out["problems"].append("no case of the project lies directly in this folder")
+    if out["problems"]:
+        return out
+    present = [c for c in members if Path(c["path"]).is_dir()]
+    ids = {c["id"] for c in members}
+    if cases is not None:
+        ticked = [c for c in present if c["id"] in set(cases) & ids]
+    else:
+        ticked = [c for c in present if c["included"]] or present
+    plan = pimc.plan([c["path"] for c in present], only=[c["path"] for c in ticked], time=time) \
+        if present else {"cases": [], "common_times": [], "time": None, "tolerance": None,
+                         "problems": ["the case folders are missing"]}
+    rows = {r["path"]: r for r in plan["cases"]}
+    for c in members:
+        r = rows.get(c["path"])
+        if r is None:
+            r = {"name": Path(c["path"]).name, "path": c["path"], "selected": False, "ready": False,
+                 "problems": ["the case folder is missing"]}
+        out["cases"].append({**r, "id": c["id"], "included": c["included"]})
+    out.update({k: plan[k] for k in ("common_times", "time", "tolerance", "problems")})
+    return out
 
 
 @router.get("/{pid}/runs")
@@ -707,14 +815,18 @@ def get_zip(pid: str, path: str = "runs"):
     cannot be opened (removed meanwhile, e.g. by a running job) is left out."""
     base = safe_child(_dir(pid), path)
     files = [base] if base.is_file() else [f for f in sorted(base.rglob("*")) if f.is_file()]
+    return _zip_response([(f, f.relative_to(base.parent).as_posix()) for f in files], f"{pid}_{base.name}.zip")
 
+
+def _zip_response(entries: list[tuple[Path, str]], name: str) -> StreamingResponse:
+    """(file, name in the archive) pairs as a zip attachment, streamed while it is built."""
     def gen():
         sink = _Sink()
         with zipfile.ZipFile(sink, "w", allowZip64=True) as z:
-            for f in files:
+            for f, arc in entries:
                 try:
                     src = open(f, "rb")
-                    info = zipfile.ZipInfo.from_file(f, f.relative_to(base.parent).as_posix())
+                    info = zipfile.ZipInfo.from_file(f, arc)
                 except OSError:
                     continue
                 with src:
@@ -728,5 +840,104 @@ def get_zip(pid: str, path: str = "runs"):
                                 yield sink.take()
                 yield sink.take()
         yield sink.take()
-    return StreamingResponse(gen(), media_type="application/zip",
-                             headers=_attachment(f"{pid}_{base.name}.zip"))
+    return StreamingResponse(gen(), media_type="application/zip", headers=_attachment(name))
+
+
+def _export_files(p: dict, runs_dir: Path, run: list[str], wanted, task: str | None = None,
+                  what: str = "run") -> dict[str, list[tuple[Path, str]]]:
+    """The files of the named runs that wanted(path below the run folder) picks, per case:
+    {case id: [(file, path below the case's output folder)]}. A case found in several runs
+    takes the files of the first one named (the Results tab names the newest first); files
+    directly in the run folder go under the case id ''. With `task` every run must be of it."""
+    found: dict[str, list[tuple[Path, str]]] = {}
+    for name in dict.fromkeys(run):
+        r = safe_child(runs_dir, name)
+        if r.parent != runs_dir.resolve() or not r.is_dir():
+            raise HTTPException(404, f"no run '{name}'")
+        if task is not None:
+            try:
+                made_by = json.loads((r / "job.json").read_text()).get("task")
+            except (OSError, ValueError):
+                made_by = None
+            if made_by != task:
+                raise HTTPException(422, f"'{name}' is not a {what}")
+        here: dict[str, list[tuple[Path, str]]] = {}
+        for f in sorted(r.rglob("*")):
+            rel = f.relative_to(r).as_posix()
+            if not wanted(rel) or not f.is_file():
+                continue
+            cid = _case_of(p, rel)
+            if cid is None or not rel.startswith(f"{cid}/"):
+                cid = rel.split("/", 1)[0] if task is not None else ""
+            here.setdefault(cid, []).append((f, rel[len(cid) + 1:] if cid else rel))
+        for cid, files in here.items():
+            found.setdefault(cid, files)  # the first run named wins for a case
+    return found
+
+
+def _export_folders(found: dict[str, list]) -> dict[str, str]:
+    """Folder of each case in an export archive: its folder name, the whole id (with '_')
+    when two cases share that name; '' (the run folder) stays the archive root."""
+    short = [cid.rsplit("/", 1)[-1] for cid in found]
+    return {cid: s if short.count(s) == 1 else cid.replace("/", "_") for cid, s in zip(found, short)}
+
+
+_EXPORT_MAX_RUNS = 200
+
+
+@router.get("/{pid}/images/zip")
+def images_zip(pid: str, run: list[str] = Query(...), case: list[str] | None = Query(None),
+               name: str | None = None):
+    """The images the calculations wrote (<case output>/images/*.png, and the run's own
+    images/ such as the summary table) of the named runs as one zipped folder,
+    <project>_images/<case>/<file>: per case the files of the first run named that holds
+    them. `case` limits it to these case ids, `name` to the files of that name (one field
+    or chart of every case)."""
+    p = load(pid)
+    if len(run) > _EXPORT_MAX_RUNS:
+        raise HTTPException(422, f"at most {_EXPORT_MAX_RUNS} runs")
+
+    def wanted(rel: str) -> bool:
+        parts = rel.split("/")
+        return len(parts) >= 2 and parts[-2] == "images" and rel.lower().endswith(".png") \
+            and (name is None or parts[-1] == name)
+
+    found = _export_files(p, _dir(pid) / "runs", run, wanted)
+    if case is not None:
+        found = {cid: files for cid, files in found.items() if cid in case or cid == ""}
+    if not found:
+        raise HTTPException(404, "these runs hold no images (yet)")
+    folder = _export_folders(found)
+    root = f"{pid}_images"
+    entries = [(f, "/".join(x for x in (root, folder[cid], Path(inner).name) if x))
+               for cid in sorted(found) for f, inner in found[cid]]
+    stem = Path(name).stem if name else folder[next(iter(found))] if len(found) == 1 else ""
+    return _zip_response(entries, f"{root}_{stem}.zip" if stem else f"{root}.zip")
+
+
+# what the PIMC export holds: the JSON results and the figures (PDF copies of the figures on request)
+_PIMC_EXPORT = {".json", ".png"}
+_PIMC_MAX_RUNS = _EXPORT_MAX_RUNS
+
+
+@router.get("/{pid}/pimc/zip")
+def pimc_zip(pid: str, run: list[str] = Query(...), pdf: bool = False):
+    """The JSON files and figures of PIMC workflow runs as one zipped folder,
+    <project>_PIMC/<case>/...: per case the files of the first run named that holds it (the
+    Results tab names the newest run first), in the layout of its output folder (results/*.json,
+    results/*.png, flow_matrices_<case>.json). The job record and progress file of a run are not
+    part of it. `pdf` adds the PDF copies of the figures."""
+    p = load(pid)
+    if len(run) > _PIMC_MAX_RUNS:
+        raise HTTPException(422, f"at most {_PIMC_MAX_RUNS} runs")
+    want = _PIMC_EXPORT | ({".pdf"} if pdf else set())
+    # job.json and progress.json of the run folder are the app's own records
+    found = _export_files(p, _dir(pid) / "runs", run,
+                          lambda rel: "/" in rel and Path(rel).suffix.lower() in want, "pimc", "PIMC Workflow run")
+    if not found:
+        raise HTTPException(404, "these runs hold no JSON files or figures (yet)")
+    folder = _export_folders(found)
+    root = f"{pid}_PIMC"
+    entries = [(f, f"{root}/{folder[cid]}/{inner}") for cid in sorted(found) for f, inner in found[cid]]
+    name = f"{root}_{folder[next(iter(found))]}.zip" if len(found) == 1 else f"{root}.zip"
+    return _zip_response(entries, name)

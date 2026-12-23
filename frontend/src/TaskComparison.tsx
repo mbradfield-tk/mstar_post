@@ -121,7 +121,7 @@ export default function TaskComparison({ project, task, runs, onOpenRun }: {
             <table className="grid">
               <thead><tr>
                 <th>case</th>
-                {condCols.map((k, i) => <th key={k.key} className={i === condCols.length - 1 ? "cond" : ""} title={`${k.key} (from input.xml)`}>{k.label}<span className="muted"> [{k.unit}]</span></th>)}
+                {condCols.map((k, i) => <th key={k.key} className={i === condCols.length - 1 ? "cond" : ""} title={k.unit ? `${k.key} (from input.xml)` : "the reactor named for the case on the Run tab"}>{k.label}{k.unit && <span className="muted"> [{k.unit}]</span>}</th>)}
                 {metrics.map((m) => <th key={m.col} title={`${m.col}\nfrom ${m.source}`}>{m.label}{m.unit && <span className="muted"> [{m.unit}]</span>}</th>)}
               </tr></thead>
               <tbody>
@@ -133,7 +133,7 @@ export default function TaskComparison({ project, task, runs, onOpenRun }: {
                     <tr key={c} className={`${c === ref ? "refrow" : ""}${order.has(c) ? "" : " excluded"}`}>
                       <td className="mono" title={`${c}\nfrom run ${r?.label ?? r?.name ?? "?"} (${when(r?.created_at ?? null)})${order.has(c) ? "" : "\nno longer in the project"}`}>
                         {caseName(project, c)}{stale && <span className="muted small" title="value from an older run than the newest one"> *</span>}</td>
-                      {condCols.map((k, i) => <td key={k.key} className={`num${i === condCols.length - 1 ? " cond" : ""}`}>{fmt(cond(c, k.key))}</td>)}
+                      {condCols.map((k, i) => <td key={k.key} className={`${k.unit ? "num" : "nowrap"}${i === condCols.length - 1 ? " cond" : ""}`}>{fmt(cond(c, k.key))}</td>)}
                       {metrics.map((m) => {
                         const v = row[m.col] ?? null;
                         const p = showPct && refRow && c !== ref ? pct(v, refRow[m.col] ?? null) : null;

@@ -2,7 +2,9 @@
 
 A job runs a list of commands sequentially in its own process group, with
 stdout/stderr appended to <run dir>/job.log. Status changes are broadcast to
-WebSocket subscribers.
+WebSocket subscribers. Jobs of tasks marked `parallel` (one job per case) have a
+queue of their own and run side by side. A script may report how far it is in
+<run dir>/progress.json (read_progress).
 """
 from __future__ import annotations
 
@@ -25,6 +27,51 @@ _COLS = ("id", "project", "task", "label", "status", "commands", "run_dir",
          "created_at", "started_at", "finished_at", "returncode", "pid", "step",
          "params", "error", "user")
 _KILL_GRACE_S = 10.0
+PROGRESS_FILE = "progress.json"
+_PROGRESS_MAX = 512 * 1024
+
+
+def pool_of(task: str) -> str:
+    """The queue a task's jobs wait in: "parallel" (one job per case, side by side) or "main"."""
+    from app import tasks as _tasks
+    t = _tasks.TASKS.get(task)
+    return "parallel" if t is not None and t.parallel else "main"
+
+
+def pool_limits() -> dict[str, int]:
+    return {"main": config.MAX_JOBS, "parallel": config.MAX_PARALLEL_JOBS}
+
+
+def read_progress(j: dict) -> dict | None:
+    """What the job's script reports about itself in <run dir>/progress.json: {state, fraction,
+    eta_s, stages: [{id, label, status, fraction, detail, started, finished}], series: [...]}.
+    None when the script writes no such file (or it cannot be read at this moment)."""
+    f = Path(j["run_dir"]) / PROGRESS_FILE
+    try:
+        if f.stat().st_size > _PROGRESS_MAX:
+            return None
+        d = json.loads(f.read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(d, dict) or not isinstance(d.get("stages"), list):
+        return None
+    # the file of an earlier attempt (the job was queued again) says nothing about this one
+    if j.get("started_at") and isinstance(d.get("updated"), (int, float)) and d["updated"] < j["started_at"] - 5:
+        return None
+    return d
+
+
+def progress_summary(j: dict) -> dict | None:
+    """The line of a job in a list: overall fraction, time left and the stage it is in."""
+    d = read_progress(j)
+    if d is None:
+        n = len(j["commands"])
+        if j["status"] != "running" or n < 2:
+            return None
+        return {"fraction": j["step"] / n, "eta_s": None, "stage": f"step {j['step'] + 1} of {n}", "detail": ""}
+    stage = next((s for s in d["stages"] if s.get("status") == "running"), None)
+    return {"fraction": d.get("fraction"), "eta_s": d.get("eta_s"),
+            "stage": stage.get("label", "") if stage else "", "detail": stage.get("detail", "") if stage else ""}
 
 
 def clean_user(name: str | None) -> str:
@@ -65,6 +112,26 @@ def launcher_argv(task: str, argv: list[str], user: str) -> list[str]:
     lid = (t.launcher if t and t.launcher else task)
     args = argv if task == "custom_script" else argv[2:]
     return [*config.SUDO, "-u", user, str(config.HELPER_DIR / "run"), "--task", lid, "--", *args]
+
+
+def launcher_missing(task: str, user: str | None) -> str | None:
+    """Hosted mode: why the root-installed launcher cannot start this task for `user` (its
+    command is not in helper.conf yet: the calculation is newer than the installed
+    configuration), else None."""
+    if not runs_as_user(clean_user(user)) or task == "custom_script":
+        return None
+    from app import tasks as _tasks
+    t = _tasks.TASKS.get(task)
+    lid = t.launcher if t and t.launcher else task
+    conf = Path(os.environ.get("MSTAR_POST_HELPER_CONF") or "/etc/mstar_post/helper.conf")
+    try:
+        known = json.loads(conf.read_text()).get("tasks") or {}
+    except (OSError, ValueError):
+        return None
+    if lid in known:
+        return None
+    return (f"the job launcher of this server does not know the calculation '{lid}' yet: "
+            "an administrator must run `sudo deploy/update_helpers.sh` once")
 
 
 def _conn() -> sqlite3.Connection:
@@ -317,9 +384,16 @@ class JobManager:
     async def _dispatch(self) -> None:
         if not self._started:
             return
-        running = sum(1 for j in list_jobs() if j["status"] == "running")
-        queued = [j for j in list_jobs() if j["status"] == "queued"]
-        for j in sorted(queued, key=lambda j: j["created_at"])[:max(0, config.MAX_JOBS - running)]:
+        every = list_jobs()
+        free = pool_limits()
+        for j in every:
+            if j["status"] == "running":
+                free[pool_of(j["task"])] -= 1
+        for j in sorted((j for j in every if j["status"] == "queued"), key=lambda j: j["created_at"]):
+            pool = pool_of(j["task"])
+            if free[pool] <= 0:
+                continue
+            free[pool] -= 1
             _update(j["id"], status="running", started_at=time.time())
             t = asyncio.create_task(self._run(j["id"]))
             self._tasks.add(t)
@@ -352,7 +426,8 @@ class JobManager:
                 if jid in self._cancel:
                     break
                 _update(jid, step=i)
-                argv = launcher_argv(j["task"], cmd["argv"], j["user"]) \
+                # a step of another script names the launcher it runs under (cmd["launcher"])
+                argv = launcher_argv(cmd.get("launcher") or j["task"], cmd["argv"], j["user"]) \
                     if runs_as_user(j.get("user")) else cmd["argv"]
                 with open(log, "ab") as fh:
                     fh.write(f"\n$ {' '.join(argv)}\n".encode())

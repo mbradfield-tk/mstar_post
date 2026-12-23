@@ -1255,12 +1255,17 @@ export default function ViewerView({ project, onRefresh, active = true }: { proj
         <label>View <select value={layout} onChange={(e) => setLayout(e.target.value as typeof layout)}>
           <option value="both">2D + 3D</option><option value="2d">2D</option><option value="3d">3D</option></select></label>
         {!invA && <div className="muted">scanning outputs...</div>}
-        {invA && !imgKinds.length && <div className="muted">No .vti volume or slice output found.</div>}
+        {invA && !imgKinds.length && <div className="muted">No volume or slice output (.vti, or .vtu of a refined lattice) found.</div>}
         {!!imgKinds.length && (
           <Section id="plane" title="Plane">
             <label>Output <select value={kindName} onChange={(e) => pickKind(e.target.value)}>
               {imgKinds.map((k) => <option key={k.kind} value={k.kind}>{k.kind} ({k.type}, {k.times.length})</option>)}
             </select></label>
+            {kind?.levels && kind.levels.length > 1 && kind.spacing && (
+              <div className="muted" title="A refined lattice is shown on one grid at its finest spacing (coarsened when that grid would be too large): a cell of a coarser level fills several samples. Means over the volume are weighted by the cell volume.">
+                refined lattice: dx {kind.levels.map((v) => +(v * 1e3).toPrecision(3)).join(" / ")} mm, shown on a {+(kind.spacing[0] * 1e3).toPrecision(3)} mm grid
+              </div>
+            )}
             {kind && (
               <>
                 <SliderNum label={`Time [s] (${ti + 1}/${kind.times.length})`} min={0} max={kind.times.length - 1} step={1} disabled={recording}

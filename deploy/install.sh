@@ -39,22 +39,7 @@ install -o root -g root -m 755 "$APP/deploy/helpers/auth_helper.py" "$LIBEXEC/au
 
 echo "== $CONF_DIR/helper.conf (roots and the whitelisted task commands)"
 install -d -m 755 "$CONF_DIR"
-( cd "$APP/backend" && MSTAR_POST_DATA="$DATA" python3 - <<'EOF'
-import json, sys
-from app import config
-print(json.dumps({
-    "roots": [str(r) for r in config.ROOTS],
-    "write_roots": [str(r) for r in config.WRITE_ROOTS],
-    "min_uid": config.MIN_UID,
-    "tasks": {
-        "stats_summary": [config.STATS_SUMMARY_PY, str(config.STATS_SUMMARY)],
-        "cfd_zoner": [config.ZONER_PY, str(config.ZONER)],
-        "calc_ua": [config.CALC_UA_PY, str(config.CALC_UA)],
-    },
-    "interpreters": sorted({sys.executable, config.STATS_SUMMARY_PY, config.ZONER_PY, config.CALC_UA_PY}),
-}, indent=2))
-EOF
-) > "$CONF_DIR/helper.conf.tmp"
+MSTAR_POST_DATA="$DATA" python3 "$APP/deploy/helper_conf.py" > "$CONF_DIR/helper.conf.tmp"
 mv "$CONF_DIR/helper.conf.tmp" "$CONF_DIR/helper.conf"
 chmod 644 "$CONF_DIR/helper.conf"
 

@@ -26,6 +26,9 @@ CACHE_DIR = DATA_DIR / "cache"
 CACHE_MAX_BYTES = int(float(os.environ.get("MSTAR_POST_CACHE_GB", "20")) * 1024 ** 3)
 DB_PATH = DATA_DIR / "jobs.db"
 MAX_JOBS = int(os.environ.get("MSTAR_POST_MAX_JOBS", "1"))
+# jobs of tasks that run one job per case side by side (Task.parallel, e.g. the PIMC workflow)
+# have a queue of their own: this many at a time, next to the MAX_JOBS of the other tasks
+MAX_PARALLEL_JOBS = int(os.environ.get("MSTAR_POST_MAX_PARALLEL_JOBS", "8"))
 
 STATS_SUMMARY = Path(os.environ.get(
     "MSTAR_STATS_SUMMARY", TOOLS_DIR / "mstar_stats_summary" / "mstar_stats_summary.py"))
@@ -34,6 +37,13 @@ ZONER = Path(os.environ.get("MSTAR_ZONER", TOOLS_DIR / "cfd_zoner" / "cfd_zoner.
 ZONER_PY = os.environ.get("MSTAR_ZONER_PY", _tool_python("cfd_zoner"))
 CALC_UA = Path(os.environ.get("MSTAR_CALC_UA", TOOLS_DIR / "heat_transfer" / "calc_ua.py"))
 CALC_UA_PY = os.environ.get("MSTAR_CALC_UA_PY", _tool_python("heat_transfer"))
+PIMC = Path(os.environ.get("MSTAR_PIMC", TOOLS_DIR / "PIMC_Purdue" / "pimc_workflow.py"))
+PIMC_PY = os.environ.get("MSTAR_PIMC_PY", _tool_python("PIMC_Purdue"))
+
+# the reactor list of the Mixing Lab app: the menu a case's reactor is chosen from (app/reactors.py)
+REACTORS_CSV = Path(os.environ.get("MSTAR_POST_REACTORS", "/opt/apps/mixing_lab_2/data/reactors.csv"))
+# every case needs a reactor name before a calculation runs on it (0 = not asked for)
+REQUIRE_REACTOR = os.environ.get("MSTAR_POST_REQUIRE_REACTOR", "1") != "0"
 
 # --- multi-user hosting -------------------------------------------------------------
 # Root-installed helpers (deploy/install.sh) let the service act as the logged-in user:

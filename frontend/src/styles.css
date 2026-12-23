@@ -7,7 +7,7 @@
   --banner-bg: #4c1d1d; --banner-text: #fecaca; --differs: #3b2f12; --excluded: #6b7a90;
   --cite: #c4b5fd; --placeholder: #7c8aa3; --canvas-bg: #111a2b;
   --st-bg: #3b4b66; --st-run-bg: #1e3a8a; --st-run: #bfdbfe; --st-ok-bg: #14532d; --st-ok: #bbf7d0;
-  --st-bad-bg: #7f1d1d; --st-bad: #fecaca;
+  --st-bad-bg: #7f1d1d; --st-bad: #fecaca; --warn: #fbbf24;
   color-scheme: dark;
   --shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
   --error-bg: rgba(248, 113, 113, 0.1);
@@ -22,7 +22,7 @@
   --banner-bg: #fee2e2; --banner-text: #7f1d1d; --differs: #fff4dc; --excluded: #9ca3af;
   --cite: #7c3aed; --placeholder: #9ca3af; --canvas-bg: #e5e7eb;
   --st-bg: #e5e7eb; --st-run-bg: #dbeafe; --st-run: #1d4ed8; --st-ok-bg: #dcfce7; --st-ok: #15803d;
-  --st-bad-bg: #fee2e2; --st-bad: #b91c1c;
+  --st-bad-bg: #fee2e2; --st-bad: #b91c1c; --warn: #b45309;
   color-scheme: light;
   --shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
   --error-bg: #fef2f2;
@@ -412,3 +412,101 @@ tr.checked td { background: var(--accent-bg); }
 .seg button { border-radius: 0; margin-left: -1px; }
 .seg button:first-child { border-radius: 5px 0 0 5px; margin-left: 0; }
 .seg button:last-child { border-radius: 0 5px 5px 0; }
+
+/* job progress (JobProgress.tsx): overall bar, stages as a stepper, time by stage, small charts */
+.jobprogress { border: 1px solid var(--line); border-radius: 8px; background: var(--panel-2); padding: 10px 12px; margin: 8px 0; }
+.jp-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.jp-pct { min-width: 44px; text-align: right; font-variant-numeric: tabular-nums; }
+.jp-bar { height: 6px; background: var(--control); border-radius: 4px; overflow: hidden; }
+.jp-bar.big { height: 12px; border-radius: 6px; flex: 1 1 260px; min-width: 160px; }
+.jp-bar.mini { height: 8px; width: 110px; flex: none; }
+.jp-fill { height: 100%; width: 0; background: var(--accent); border-radius: inherit; transition: width 0.6s ease; }
+.jp-fill.done { background: var(--ok); }
+.jp-fill.failed { background: var(--bad); }
+.jp-fill.cancelled, .jp-fill.skipped, .jp-fill.queued { background: var(--muted); }
+.jp-fill.running { background-image: linear-gradient(45deg, rgba(255, 255, 255, 0.22) 25%, transparent 25%, transparent 50%,
+  rgba(255, 255, 255, 0.22) 50%, rgba(255, 255, 255, 0.22) 75%, transparent 75%); background-size: 16px 16px;
+  animation: jp-stripes 0.9s linear infinite; }
+.jp-fill.indeterminate { width: 40%; animation: jp-slide 1.4s ease-in-out infinite, jp-stripes 0.9s linear infinite; }
+@keyframes jp-stripes { from { background-position: 16px 0; } to { background-position: 0 0; } }
+@keyframes jp-slide { 0% { margin-left: -40%; } 100% { margin-left: 100%; } }
+.jp-steps { list-style: none; display: flex; gap: 0; margin: 14px 0 4px; padding: 0; overflow-x: auto; }
+.jp-step { flex: 1 1 0; min-width: 104px; padding: 0 8px 0 0; position: relative; }
+.jp-node { display: flex; align-items: center; margin-bottom: 5px; }
+.jp-node::after { content: ""; flex: 1; height: 2px; background: var(--control-line); margin-left: 4px; }
+.jp-step:last-child .jp-node::after { visibility: hidden; }
+.jp-step.done .jp-node::after { background: var(--ok); }
+.jp-dotbox { width: 22px; height: 22px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center;
+  font-size: 12px; font-weight: 700; border: 2px solid var(--control-line); color: var(--muted); background: var(--panel); flex: none; }
+.jp-step.done .jp-dotbox { border-color: var(--ok); background: var(--ok); color: var(--panel); }
+.jp-step.failed .jp-dotbox { border-color: var(--bad); background: var(--bad); color: var(--panel); }
+.jp-step.cancelled .jp-dotbox, .jp-step.skipped .jp-dotbox { border-style: dashed; }
+.jp-step.running .jp-dotbox { border-color: var(--accent); color: var(--accent); border-top-color: transparent; animation: jp-spin 1s linear infinite; font-size: 0; }
+@keyframes jp-spin { to { transform: rotate(360deg); } }
+.jp-label { font-size: 13px; font-weight: 600; line-height: 1.25; margin-bottom: 4px; }
+.jp-step.pending .jp-label, .jp-step.skipped .jp-label { color: var(--muted); font-weight: 400; }
+.jp-step.running .jp-label { color: var(--accent); }
+.jp-step .jp-bar { margin-right: 6px; }
+.jp-detail { margin-top: 3px; min-height: 1.2em; overflow-wrap: anywhere; }
+.jp-time { font-variant-numeric: tabular-nums; }
+.jp-timeline { margin-top: 8px; }
+.jp-gantt { display: flex; height: 18px; border-radius: 4px; overflow: hidden; background: var(--control); margin-top: 2px; }
+.jp-seg { flex: 1 1 0; min-width: 2px; font-size: 11px; line-height: 18px; padding: 0 4px; white-space: nowrap; overflow: hidden;
+  text-overflow: ellipsis; color: var(--panel); background: var(--ok); border-right: 1px solid var(--panel-2); }
+.jp-seg:nth-child(even) { filter: brightness(0.86); }
+.jp-seg.running { background: var(--accent); }
+.jp-seg.failed { background: var(--bad); }
+.jp-seg.cancelled { background: var(--muted); }
+.jp-charts { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 8px; }
+.jp-chart { margin: 0; width: 340px; max-width: 100%; }
+.jp-chart figcaption { font-size: 12px; color: var(--muted); }
+.jp-chart svg { width: 100%; height: auto; display: block; }
+.jp-axis { stroke: var(--control-line); stroke-width: 1; }
+.jp-line { fill: none; stroke: var(--accent); stroke-width: 1.8; stroke-linejoin: round; }
+.jp-dot { fill: var(--accent); }
+.jp-tick { fill: var(--muted); font-size: 10px; }
+.jp-mini { display: flex; align-items: center; gap: 6px; }
+.jp-stage { max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media (prefers-reduced-motion: reduce) { .jp-fill, .jp-step.running .jp-dotbox { animation: none !important; transition: none; } }
+/* PIMC workflow batch panel on the Run tab (PimcRun.tsx) */
+.pimc-batch .tablewrap { max-height: 46vh; margin: 6px 0; background: var(--panel); border-radius: 4px; }
+.pimc-batch table.grid { margin: 0; }
+.pimc-batch select { max-width: 100%; }
+.pimc-warn { color: var(--warn); margin: 4px 0; }
+.pimc-ok { color: var(--ok); }
+.pimc-time { margin-top: 6px; }
+/* PIMC workflow results (PimcResults.tsx) */
+.pimc-top { display: flex; gap: 14px; align-items: flex-start; flex-wrap: wrap; margin-top: 6px; }
+.pimc-top > .grow { flex: 1 1 420px; min-width: 0; }
+.pimc-fig { max-width: 100%; border-radius: 4px; cursor: zoom-in; background: #fff; display: block; }
+.pimc-fig.main { width: 420px; }
+.pimc-figs { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 12px; margin-top: 6px; }
+.pimc-figs figure { margin: 0; }
+.pimc-zoom { max-width: 94vw; max-height: 92vh; background: #fff; border-radius: 6px; cursor: zoom-out; }
+.pimc-matrix th:first-child { text-align: left; }
+.pimc-matrix td { min-width: 96px; }
+.pimc-files { margin: 6px 0 0; padding-left: 18px; line-height: 1.7; }
+.pimc-dims { margin-top: 6px; line-height: 1.45; }
+.pimc-zip { display: inline-flex; align-items: center; gap: 8px; }
+/* the reactor of each case (ReactorAssign.tsx, Run tab) */
+.reactors { border: 1px solid var(--line); border-radius: 6px; background: var(--panel-2); padding: 8px 10px; margin: 8px 0; }
+.reactors.todo { border-color: var(--warn); }
+.reactors .row { margin: 2px 0; }
+.reactor-all { padding: 6px 0; }
+.reactor-pick { display: inline-flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+.reactor-pick select { max-width: 330px; }
+.reactor-name { width: 220px; }
+.reactor-table td { vertical-align: middle; }
+.reactor-over, .reactor-needed { color: var(--warn); }
+/* images written by the calculations (RunImages.tsx) */
+.img-grid { display: grid; grid-template-columns: repeat(var(--img-cols, 2), minmax(0, 1fr)); gap: 12px; margin: 8px 0; }
+.img-card { margin: 0; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); overflow: hidden; }
+.img-card img { display: block; width: 100%; background: #fff; cursor: zoom-in; min-height: 60px; }
+.img-card figcaption { display: flex; gap: 8px; align-items: baseline; padding: 4px 8px; }
+.img-card figcaption .grow { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.img-kind { margin: 14px 0 0; }
+.img-view { flex-direction: column; gap: 8px; }
+.img-view-bar { display: flex; gap: 8px; align-items: center; width: min(1500px, 96vw); background: var(--panel);
+  border: 1px solid var(--control-line); border-radius: 8px; padding: 6px 10px; }
+.img-view-bar .grow { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.img-zoom { max-width: 96vw; max-height: calc(100vh - 90px); background: #fff; border-radius: 6px; }

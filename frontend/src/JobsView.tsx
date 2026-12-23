@@ -1,6 +1,7 @@
 import { memo, useEffect, useRef, useState } from "react";
 import { api, type Job } from "./api";
 import { useDialog } from "./Dialog";
+import JobProgress, { MiniProgress, useJobProgress, useJobsProgress } from "./JobProgress";
 import { dropJob, putJob, useJobs } from "./jobsStore";
 import { useUser } from "./user";
 import { usePageVisible } from "./visible";
@@ -48,6 +49,9 @@ export default memo(function JobsView({ project, selected, onSelect, onOpenResul
     const id = setInterval(() => setTick((t) => t + 1), 1000);
     return () => clearInterval(id);
   }, [anyActive, shown]);
+  // how far the jobs are: one line per active job for the list, the stages of the open job
+  const lines = useJobsProgress(project, anyActive, shown && selected === null);
+  const progress = useJobProgress(job, shown);
 
   const resetLog = () => {
     setLog("");
@@ -153,11 +157,12 @@ export default memo(function JobsView({ project, selected, onSelect, onOpenResul
           {jobs.length > 0 ? (
             <div className="tablewrap">
               <table className="grid project-table">
-                <thead><tr><th>Job</th><th>Status</th><th>Task</th><th>Started by</th><th>Created</th><th>Duration</th><th /></tr></thead>
+                <thead><tr><th>Job</th><th>Status</th><th>Progress</th><th>Task</th><th>Started by</th><th>Created</th><th>Duration</th><th /></tr></thead>
                 <tbody>{jobs.map((j) => (
                   <tr key={j.id} className="clickable" onClick={() => onSelect(j.id)}>
                     <td><b>{j.label}</b></td>
                     <td><span className={`status ${j.status}`}>{j.status}</span></td>
+                    <td><MiniProgress line={lines[j.id]} status={j.status} /></td>
                     <td>{j.task}</td>
                     <td>{j.user || "—"}</td>
                     <td className="nowrap">{when(j.created_at)}</td>
@@ -195,6 +200,7 @@ export default memo(function JobsView({ project, selected, onSelect, onOpenResul
               {job.error && <span className="error"> | {job.error}</span>}
               {" | "}<span className="mono">{job.run_dir}</span>
             </div>
+            {progress.read && <JobProgress job={job} progress={progress.progress} now={Date.now() / 1000} />}
             <details>
               <summary className="small">Commands</summary>
               <pre className="log small">{job.commands.map((c) => c.argv.join(" ")).join("\n")}</pre>

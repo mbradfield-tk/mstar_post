@@ -22,7 +22,7 @@ def _load_mss():
 
 mss = _load_mss()
 
-TIME_IN_NAME = re.compile(r"\.([-+]?\d+(?:\.\d*)?(?:[eE][-+]?\d+)?)\.vt[ipk]$")
+TIME_IN_NAME = re.compile(r"\.([-+]?\d+(?:\.\d*)?(?:[eE][-+]?\d+)?)\.vt[ipku]$")
 _BLOCK = re.compile(r"^block\d+$", re.I)
 _SKIP = {"checkpoint", "stats", "input", "zoner_output", "zoner_comparison", "stats_plots"}
 _VTK_EXT = (".vti", ".vtp", ".vtk", ".vtu")
@@ -117,6 +117,13 @@ def _scan(top: Path) -> list[Path]:
     return hits
 
 
+def _polys(p: Path) -> bool:
+    try:
+        return vtkio.header(p).get("NumberOfPolys", 0) > 0
+    except Exception:
+        return False
+
+
 _inv_cache: dict = {}
 
 
@@ -158,8 +165,9 @@ def inventory(case: Path) -> dict:
             continue
         typ, axis, pos = "surface", None, None
         if "NumberOfPolys" in h or "NumberOfPoints" in h:
-            # .vtp without polygons: point clouds / slice outlines, not shown in 3D
-            typ = "surface" if h.get("NumberOfPolys", 0) > 0 else "points"
+            # .vtp without polygons: point clouds / slice outlines, not shown in 3D. With several
+            # blocks (GPUs, lattice levels) the surface may lie in any of them: the first can be empty.
+            typ = "surface" if any(_polys(q) for q in by_time[times[0]]) else "points"
         if "extent" in h:
             e = h["extent"]
             thin = [a for a in range(3) if e[2 * a + 1] == e[2 * a]]
@@ -175,6 +183,8 @@ def inventory(case: Path) -> dict:
             "extent": h.get("extent"), "origin": h.get("origin"),
             "spacing": h.get("spacing"), "slice_axis": axis, "slice_pos": pos,
             "file_size": h["size"],
+            # refined lattice (.vtu): the lattice spacings, coarsest first; shown on the finest
+            "levels": h.get("levels"),
         })
     inv = {"case": str(case), "kinds": kinds,
            "geometry": [{"name": n, "file": p.relative_to(case).as_posix()}

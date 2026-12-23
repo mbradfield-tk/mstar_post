@@ -25,7 +25,7 @@ export default function CaseCatalog({ onOpenProject }: { onOpenProject: (id: str
   }, [rows]);
 
   const q = filter.toLowerCase();
-  const shown = (rows ?? []).filter((r) => !q || r.uid.includes(q) || r.path.toLowerCase().includes(q)
+  const shown = (rows ?? []).filter((r) => !q || r.uid.includes(q) || r.path.toLowerCase().includes(q) || (r.reactor?.name ?? "").toLowerCase().includes(q)
     || r.projects.some((p) => p.name.toLowerCase().includes(q) || p.case_id.toLowerCase().includes(q)
       || p.owner.toLowerCase().includes(q) || p.program.toLowerCase().includes(q) || p.purpose.toLowerCase().includes(q)))
     .sort((a, b) => {
@@ -40,8 +40,8 @@ export default function CaseCatalog({ onOpenProject }: { onOpenProject: (id: str
       {label}{sort.key === k ? (sort.asc ? " \u25b2" : " \u25bc") : ""}</th>);
   const copy = (uid: string) => copyText(uid).then((ok) => { if (ok) { setCopied(uid); setTimeout(() => setCopied(null), 1500); } });
   const exportCsv = () => download("mstar_post_cases.csv", toCsv(
-    ["case_id", "name", "folder", "projects", "simulated_end_s", ...cols],
-    shown.map((r) => [r.uid, r.name, r.path, r.projects.map((p) => `${p.name}:${p.case_id}`).join("; "),
+    ["case_id", "name", "reactor", "folder", "projects", "simulated_end_s", ...cols],
+    shown.map((r) => [r.uid, r.name, r.reactor?.name ?? "", r.path, r.projects.map((p) => `${p.name}:${p.case_id}`).join("; "),
       r.info?.end_time_s ?? "", ...cols.map((k) => r.info?.settings?.[k] ?? "")])));
 
   return (
@@ -61,7 +61,7 @@ export default function CaseCatalog({ onOpenProject }: { onOpenProject: (id: str
           <table className="grid">
             <thead><tr>
               {head("uid", "case ID", "unique across all projects; click to copy")}
-              {head("name", "name")}{head("path", "folder")}{head("projects", "projects")}
+              {head("name", "name")}<th title="the reactor the case models (named on the Run tab, kept with the case)">reactor</th>{head("path", "folder")}{head("projects", "projects")}
               <th>selected</th>{head("end", "simulated [s]")}<th>outputs</th>
               {cols.map((k) => <th key={k}>{k}</th>)}
             </tr></thead>
@@ -72,6 +72,7 @@ export default function CaseCatalog({ onOpenProject }: { onOpenProject: (id: str
                     {copied === r.uid && <span className="small muted"> copied</span>}
                     {!r.id_written && !r.missing && <span className="tag" title="the case folder is not writable: the id is stored in the project only">not in folder</span>}</td>
                   <td className="mono">{r.name}</td>
+                  <td className="nowrap">{r.reactor?.name ?? ""}</td>
                   <td className="mono small" title={r.path}>{r.path}{r.missing && <span className="error"> folder missing</span>}</td>
                   <td>{r.projects.map((p) => (
                     <a key={p.id} className="chip meta" onClick={() => onOpenProject(p.id)}
@@ -81,7 +82,7 @@ export default function CaseCatalog({ onOpenProject }: { onOpenProject: (id: str
                   <td className="small">{(r.info?.output_kinds ?? []).map((k) => <span key={k} className="tag">{k}</span>)}</td>
                   {cols.map((k) => <td key={k} className={typeof r.info?.settings?.[k] === "number" ? "num" : ""}>{fmt(r.info?.settings?.[k])}</td>)}
                 </tr>))}
-              {!shown.length && <tr><td colSpan={7 + cols.length} className="muted">{rows.length ? "No case matches the search." : "No cases yet: create a project."}</td></tr>}
+              {!shown.length && <tr><td colSpan={8 + cols.length} className="muted">{rows.length ? "No case matches the search." : "No cases yet: create a project."}</td></tr>}
             </tbody>
           </table>
         </div>

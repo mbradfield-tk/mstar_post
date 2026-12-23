@@ -129,7 +129,7 @@ export default function AllResults({ project, runs, storeKey }: {
             <table className="grid">
               <thead><tr>
                 <th>case</th>
-                {condCols.map((k, i) => <th key={k.key} className={i === condCols.length - 1 ? "cond" : ""}>{k.label}<span className="muted"> [{k.unit}]</span></th>)}
+                {condCols.map((k, i) => <th key={k.key} className={i === condCols.length - 1 ? "cond" : ""}>{k.label}{k.unit && <span className="muted"> [{k.unit}]</span>}</th>)}
                 {shownCols.map((c) => <th key={c.col} title={`${c.col}\n${c.group ?? ""} (${c.source})`}>{c.col.replace(/\s*\[[^\]]*\]\s*$/, "")}{unitOf(c.col) && <span className="muted"> [{unitOf(c.col)}]</span>}</th>)}
               </tr></thead>
               <tbody>
@@ -139,7 +139,7 @@ export default function AllResults({ project, runs, storeKey }: {
                   return (
                     <tr key={cid} className={`${cid === ref ? "refrow" : ""}${order.has(cid) ? "" : " excluded"}`}>
                       <td className="mono" title={`${cid}\nfrom run ${r?.label ?? r?.name ?? "?"} (${when(r?.created_at ?? null)})`}>{caseName(project, cid)}</td>
-                      {condCols.map((k, i) => <td key={k.key} className={`num${i === condCols.length - 1 ? " cond" : ""}`}>{fmt(cond(cid, k.key))}</td>)}
+                      {condCols.map((k, i) => <td key={k.key} className={`${k.unit ? "num" : "nowrap"}${i === condCols.length - 1 ? " cond" : ""}`}>{fmt(cond(cid, k.key))}</td>)}
                       {shownCols.map((c) => {
                         const v = row[c.col] ?? null;
                         const s = merged.std.get(cid)?.[c.col];

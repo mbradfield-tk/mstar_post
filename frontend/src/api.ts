@@ -6,12 +6,20 @@ export type CaseInfo = {
   n_stats_files: number; end_time_s: number | null; has_output: boolean;
   output_kinds: string[]; settings: CaseSettings; error?: string;
 };
+// a reactor of the Mixing Lab list (GET /api/reactors) and the reactor of a case: from that list (id) or a name typed in
+export type Reactor = {
+  id: string; name: string; owner: string; tag: string; location: string; type: string; scale: string; impeller: string;
+  volume_l: number | null; min_volume_l: number | null; tank_diameter_m: number | null;
+};
+export type ReactorList = { reactors: Reactor[]; source: string; error: string | null; required: boolean };
+export type CaseReactor = { name: string; id?: string | null };
 export type ProjectCase = {
   id: string; path: string; stats_dir: string; included: boolean; info?: CaseInfo | null; missing?: boolean;
-  uid?: string; id_written?: boolean;
+  uid?: string; id_written?: boolean; reactor?: CaseReactor | null;
 };
 export type CatalogCase = {
   uid: string; path: string; stats_dir: string; name: string; id_written: boolean; missing: boolean;
+  reactor?: CaseReactor | null;
   projects: { id: string; name: string; case_id: string; included: boolean; owner: string; program: string; purpose: string }[];
   info?: CaseInfo | null;
 };
@@ -35,13 +43,38 @@ export type TaskDef = {
   presets: { label: string; params: Record<string, unknown> }[]; per_case: boolean; group?: "base" | "addon";
   // a case setting the task needs (e.g. "Fluid model" = "free surface"); the script refuses other cases
   requires?: { setting: string; value: string; what: string } | null;
+  job_per_case?: boolean;  // one job per case, run side by side (PIMC Workflow)
 };
 export type Job = {
   id: string; project: string; task: string; label: string; user?: string | null;
   status: "queued" | "running" | "done" | "failed" | "cancelled";
-  commands: { argv: string[] }[]; run_dir: string; created_at: number;
+  commands: { argv: string[]; cwd?: string; label?: string }[]; run_dir: string; created_at: number;
   started_at: number | null; finished_at: number | null; returncode: number | null;
   step: number; params: { params: Record<string, unknown>; cases: string[] }; error: string | null;
+  batch?: string[];  // reply of a run that made one job per case: the ids of all of them
+};
+// What a job's script reports about itself (<run folder>/progress.json), drawn by JobProgress
+export type ProgressStage = { id: string; label: string; status: "pending" | "running" | "done" | "failed" | "cancelled" | "skipped";
+  fraction: number; detail: string; started: number | null; finished: number | null };
+export type ProgressSeries = { id: string; label: string; x_label: string; points: [number, number][] };
+export type JobProgress = { state: "running" | "done" | "failed" | "cancelled"; message?: string; title?: string;
+  started?: number; updated?: number; fraction: number | null; eta_s: number | null;
+  stages: ProgressStage[]; series?: ProgressSeries[] };
+export type JobProgressLine = { fraction: number | null; eta_s: number | null; stage: string; detail: string };
+// PIMC workflow: the cases of a batch folder, the time points they share, what the clean-up would delete
+export type PimcCase = {
+  id: string; name: string; path: string; included: boolean; selected: boolean; ready: boolean; problems: string[];
+  solver?: { state: "running" | "complete" | "stopped" | "ended" | "no log"; time?: number; completion?: number; runtime?: number };
+  frames?: number; incomplete_frames?: number; first_time?: number | null; last_time?: number | null; times?: number[];
+  frame?: { time: number; tag: string; files: string[]; bytes: number } | null;
+  cells?: number | null; blocks?: number;
+  vti?: Record<string, { files: number; bytes: number }>;
+  cleanup?: { volume: { files: number; bytes: number }; all: { files: number; bytes: number }; allowed: boolean };
+};
+export type PimcPlan = {
+  folder: string; root: string; inside_project: boolean; folders: { path: string; cases: number; included: number }[];
+  unlisted: string[]; max_parallel: number; cases: PimcCase[]; common_times: number[]; time: number | null;
+  tolerance: number | null; problems: string[];
 };
 export type Run = {
   name: string; path: string; task: string | null; label: string | null; job_id: string | null; user?: string | null;
@@ -54,6 +87,8 @@ export type OutputKind = {
   times: number[]; files: string[][]; arrays: ArrayInfo[];
   extent: number[] | null; origin: number[] | null; spacing: number[] | null;
   slice_axis: number | null; slice_pos: number | null; file_size: number; error?: string;
+  /** refined lattice (.vtu output): the lattice spacings [m], coarsest first; shown on a grid of `spacing` */
+  levels?: number[] | null;
 };
 export type Inventory = {
   case: string; kinds: OutputKind[]; geometry: { name: string; file: string }[];
@@ -221,6 +256,7 @@ export const api = {
   meshUrl: (path: string) => `/api/fs/mesh?${qs({ path })}`,
 
   projects: () => req<ProjectSummary[]>("/api/projects"),
+  reactors: () => req<ReactorList>("/api/reactors"),
   allCases: () => req<CatalogCase[]>("/api/cases"),
   project: (id: string, refresh = false) => req<Project>(`/api/projects/${id}${refresh ? "?refresh=true" : ""}`),
   solves: (id: string) => req<Record<string, SolveState>>(`/api/projects/${id}/solves`)
@@ -228,7 +264,9 @@ export const api = {
   createProject: (name: string, root: string, meta?: Partial<ProjectMeta>) =>
     req<Project>("/api/projects", json("POST", { name, root, ...meta })),
   patchProject: (id: string, body: Partial<{ name: string; included: Record<string, boolean>;
-    ref_case: string; notes: string; aliases: Record<string, string> } & ProjectMeta>) =>
+    ref_case: string; notes: string; aliases: Record<string, string>;
+    // case id -> its reactor: { id } of the Mixing Lab list or { name } typed in, null = none; other cases keep theirs
+    reactors: Record<string, { id?: string; name?: string } | null> } & ProjectMeta>) =>
     inOrder(`project:${id}`, () => req<Project>(`/api/projects/${id}`, json("PATCH", body))),
   rediscover: (id: string) => req<Project>(`/api/projects/${id}/rediscover`, { method: "POST" }),
   relocate: (id: string, body: { root?: string; cases?: Record<string, string> }) =>
@@ -259,6 +297,13 @@ export const api = {
   fileUrl: (id: string, path: string, download = false) =>
     `/api/projects/${id}/file?${qs({ path, download })}`,
   zipUrl: (id: string, path: string) => `/api/projects/${id}/zip?${qs({ path })}`,
+  // the JSON files and figures of PIMC workflow runs as one zipped folder (<project>_PIMC/<case>/...);
+  // per case the first run named that holds it wins, so name the newest run first
+  pimcZipUrl: (id: string, runs: string[], pdf = false) => `/api/projects/${id}/pimc/zip?${qs({ run: runs, pdf: pdf || undefined })}`,
+  // the images of runs (<case output>/images/*.png) as one zipped folder, <project>_images/<case>/<file>; per case
+  // the first run named that holds any wins (name the newest first); `name` = that image only, `cases` = these cases only
+  imagesZipUrl: (id: string, runs: string[], opt: { name?: string; cases?: string[] } = {}) =>
+    `/api/projects/${id}/images/zip?${qs({ run: runs, name: opt.name, case: opt.cases })}`,
 
   tasks: () => req<TaskDef[]>("/api/tasks"),
   jobs: (project?: string) => req<Job[]>(`/api/jobs?${qs({ project })}`),
@@ -267,6 +312,12 @@ export const api = {
   renameJob: (jid: string, label: string) => req<Job>(`/api/jobs/${jid}`, json("PATCH", { label })),
   deleteJob: (jid: string) => req<{ deleted: string }>(`/api/jobs/${jid}`, { method: "DELETE" }),
   // offset < 0 = the last `limit` bytes; start = first byte of the text (> 0 on a tail read: earlier output left out)
+  // how far a job is: its script's own report, or progress = null (the Jobs tab then shows the steps)
+  jobProgress: (jid: string) =>
+    req<{ id: string; status: Job["status"]; step: number; steps: number; progress: JobProgress | null }>(`/api/jobs/${jid}/progress`),
+  jobsProgress: (project: string) => req<Record<string, JobProgressLine>>(`/api/jobs/progress?${qs({ project })}`),
+  pimcPlan: (id: string, folder?: string | null, cases?: string[] | null, time?: number | null) =>
+    req<PimcPlan>(`/api/projects/${id}/pimc/plan?${qs({ folder, cases: cases ?? undefined, time })}`),
   jobLog: (jid: string, offset: number, limit?: number) =>
     req<{ start?: number; offset: number; size: number; text: string }>(`/api/jobs/${jid}/log?${qs({ offset, limit })}`),
 
@@ -396,6 +447,16 @@ export function cachedTasks(maxAge = 300000): Promise<TaskDef[]> {
   return entry.p;
 }
 
+// The reactor list of the Mixing Lab app, one request for every view that offers it.
+let reactorsCache: { at: number; p: Promise<ReactorList> } | null = null;
+export function cachedReactors(maxAge = 300000): Promise<ReactorList> {
+  if (reactorsCache && Date.now() - reactorsCache.at < maxAge) return reactorsCache.p;
+  const entry = { at: Date.now(), p: api.reactors() };
+  entry.p.catch(() => { if (reactorsCache === entry) reactorsCache = null; });
+  reactorsCache = entry;
+  return entry.p;
+}
+
 // Solver states of a project as last read (the Cases tab and the Viewer poll them): a tab opened
 // later starts with these instead of waiting for its first reply.
 const solvesCache = new Map<string, Record<string, SolveState>>();
@@ -406,4 +467,5 @@ export function clearApiCaches(): void {
   runsCache.clear();
   solvesCache.clear();
   tasksCache = null;
+  reactorsCache = null;
 }

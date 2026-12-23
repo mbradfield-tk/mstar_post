@@ -37,7 +37,7 @@ sudo systemctl start mstar-post && systemctl status mstar-post
 
 Requirements: `mstar_user` exists (no sudo rights needed; the installer adds the narrow rule), accounts that run jobs are in group `mstar` (needed so the service and the user can both write the run folders), and `mstar_user` can read the case folders (for the viewer and case tables). Optional: FreeCAD (`freecadcmd`, `apt install freecad`) for the 3D preview of STEP/IGES files in the Files tab (STL needs nothing). ffmpeg (`apt install ffmpeg`, with libx264) for the Viewer's MP4 movies (without it the Record button answers 501).
 
-Updating: `git pull`, `npm run build` in `frontend/`, `sudo systemctl restart mstar-post`. After a change to `deploy/helpers/` also run `sudo deploy/update_helpers.sh` (the service uses the root-owned copies in `/usr/local/libexec/mstar_post`, not the repo files); `curl localhost:5045/api/health` shows `helpers_stale: true` when that is due. Re-run `install.sh` after changing the tool paths or the sudoers rule.
+Updating: `git pull`, `npm run build` in `frontend/`, `sudo systemctl restart mstar-post`. After a change to `deploy/helpers/` or when a calculation was added (its command must be listed in `/etc/mstar_post/helper.conf`; the Run tab says so with a 501 otherwise) also run `sudo deploy/update_helpers.sh` (the service uses the root-owned copies in `/usr/local/libexec/mstar_post`, not the repo files; the script also brings the task commands of `helper.conf` up to date and keeps its roots); `curl localhost:5045/api/health` shows `helpers_stale: true` when that is due. Re-run `install.sh` after changing the tool paths or the sudoers rule.
 
 Troubleshooting: `systemctl status mstar-post` and the log in `<data folder>/service.log` (readable by group `mstar`; also `sudo journalctl -u mstar-post`). *activating (auto-restart)* with exit code 1 usually means port 5045 is already taken, typically by a personal `./run.sh`: stop it (`pkill -f 'uvicorn app.main:app'`). If the service runs but the URL does not answer from other machines, open port 5045 in the server firewall (`sudo ufw allow 5045/tcp`).
 
@@ -87,7 +87,10 @@ Settings (environment variables):
 | `MSTAR_POST_ROOTS`    | `/data:/data2`                |
 | `MSTAR_POST_DATA`     | `/data/mstar/mstar_post_data` |
 | `MSTAR_POST_MAX_JOBS` | `1`                           |
+| `MSTAR_POST_MAX_PARALLEL_JOBS` | `8` jobs at a time of calculations that run one job per case (PIMC Workflow), next to the queue above |
 | `MSTAR_POST_ADMINS`   | (empty) comma-separated admin accounts |
+| `MSTAR_POST_REACTORS` | `/opt/apps/mixing_lab_2/data/reactors.csv`: the reactor list of the Mixing Lab app, the menu a case's reactor is chosen from (columns `reactor_id`, `reactor_name`, ...); without the file names are typed in |
+| `MSTAR_POST_REQUIRE_REACTOR` | `1`: a calculation runs only on cases whose reactor is named (Run tab > Reactors); `0` = not asked for |
 | `MSTAR_POST_HELPER_DIR` | `/usr/local/libexec/mstar_post` |
 | `MSTAR_POST_HELPER_MODE` | `sudo` if the helpers exist there, else `direct` |
 

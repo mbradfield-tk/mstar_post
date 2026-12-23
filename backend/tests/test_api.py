@@ -95,6 +95,10 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "DB_PATH", tmp_path / "app" / "jobs.db")
     monkeypatch.setattr(config, "SECRET_PATH", tmp_path / "app" / "secret.key")
     monkeypatch.setattr(config, "HELPER_MODE", "direct")
+    # no reactor list on the test machine, and the tests run their jobs without naming reactors
+    # (test_reactor_of_each_case switches both on)
+    monkeypatch.setattr(config, "REACTORS_CSV", tmp_path / "no_reactors.csv")
+    monkeypatch.setattr(config, "REQUIRE_REACTOR", False)
     monkeypatch.setattr(auth, "verify_password", lambda u, p: (p == PASSWORD, "" if p == PASSWORD else "bad password"))
     auth._fail_log.clear()
     (tmp_path / "app").mkdir()
@@ -180,6 +184,15 @@ def test_helpers_as_user(client, tmp_path, monkeypatch):
     assert "/run --task stats_summary --" in log and (Path(j["run_dir"]) / "batch_summary_means.csv").is_file()
     assert st.S_IMODE(Path(j["run_dir"]).stat().st_mode) == 0o2775
     assert run_dir.is_dir()
+    # a step that names its launcher (the images step of calc_ua / cfd_zoner jobs) runs under it:
+    # calc_ua itself is not in this helper.conf, so the task's own launcher would refuse the step
+    step = [{"argv": [config.STATS_SUMMARY_PY, str(config.STATS_SUMMARY), j["run_dir"], "--rename-body"],
+             "launcher": "stats_summary"}]
+    other = run_dir / "manual"
+    jobs.make_shared_dir(other)
+    j2 = wait(client, client.portal.call(jobs.manager.submit, p["id"], "calc_ua", "manual", step, other, {}, "tester")["id"])
+    log2 = client.get(f"/api/jobs/{j2['id']}/log").json()["text"]
+    assert j2["status"] == "done" and "/run --task stats_summary --" in log2, log2
     # a guest never triggers helper calls
     logout(client)
     assert client.get(f"/api/projects/{p['id']}").status_code == 200
@@ -201,6 +214,161 @@ def test_task_registry_base_and_addons(client):
     assert "--uniformity" not in only[0]["argv"]
     # the dispersion add-on runs the stats script, so the root launcher uses that task id
     assert "stats_summary" in jobs.launcher_argv("dispersion", a, "bob") and "dispersion" not in jobs.launcher_argv("dispersion", a, "bob")[:8]
+
+
+def test_image_options_of_the_tasks(tmp_path):
+    """Every calculation can write images: the stats script takes the options itself, a job of
+    another script gets a last step that draws them under the stats_summary launcher."""
+    from app import tasks as T
+    p = {"id": "x", "name": "Proj", "program": "TAK-1", "single": False, "root": "/r", "ref_case": "a"}
+    cases = [{"id": "a", "path": "/r/a"}, {"id": "b/c", "path": "/elsewhere/c"}]
+    a = T.STATS.build(p, cases, T.coerce(T.STATS, {"image_fields": 'velocity "energy dissipation"', "image_y": 0.1,
+                                                   "image_range": "shared"}), tmp_path)[0]["argv"]
+    assert "--images" in a and a[a.index("--image-fields") + 1:][:2] == ["velocity", "energy dissipation"]
+    assert a[a.index("--image-y") + 1] == "0.1" and a[a.index("--image-range") + 1] == "shared"
+    assert a[a.index("--image-project") + 1] == "Proj, TAK-1" and "--image-average" not in a
+    off = T.STATS.build(p, cases, T.coerce(T.STATS, {"images": False}), tmp_path)[0]["argv"]
+    assert not any(x.startswith("--image") for x in off)
+    for task, raw in ((T.DISPERSION, {"image_average": True}), (T.GAS_LIQUID, {"diffusivity": 2e-9, "image_average": True})):
+        a = task.build(p, cases, T.coerce(task, raw), tmp_path)[0]["argv"]
+        assert "--images" in a and "--image-average" in a and "--image-fields" not in a  # the script's own choice of fields
+    ua = T.UA.build(p, cases, T.coerce(T.UA, {}), tmp_path)
+    step = ua[-1]
+    assert len(ua) == 3 and step["launcher"] == "stats_summary" and step["continue_on_error"] and step["label"] == "Images"
+    a = step["argv"]
+    assert a[:2] == [config.STATS_SUMMARY_PY, str(config.STATS_SUMMARY)] and "--images-only" in a and "--images" not in a
+    assert a[a.index("--output-root") + 1] == str(tmp_path) and {"--case-dir=a=/r/a", "--case-dir=b/c=/elsewhere/c"} <= set(a)
+    assert a[a.index("--image-series") + 1].startswith("--")  # no names: no Stats figure in an add-on's images
+    assert a[a.index("--image-fields") + 1] == "temperature" and a[a.index("--image-csv") + 1] == "ua.csv"
+    assert len(T.UA.build(p, cases, T.coerce(T.UA, {"images": False}), tmp_path)) == 2
+    z = T.ZONER.build(p, cases, T.coerce(T.ZONER, {"variable": "edr velocity", "image_fields": ""}), tmp_path)[-1]["argv"]
+    assert z[z.index("--image-fields") + 1:][:2] == ["energy dissipation rate", "velocity magnitude"]
+    assert z[z.index("--image-csv") + 1] == "time_trace.csv"
+    with pytest.raises(Exception) as e:
+        T.coerce(T.STATS, {"image_fields": "--output-root /elsewhere"})
+    assert e.value.status_code == 422
+
+
+def test_images_of_a_run_and_their_zip(client):
+    """A run writes its figures to <case output>/images; the run list names them, they are
+    served as files and as one zipped folder (per case the newest run named wins)."""
+    import io
+    import zipfile
+    pytest.importorskip("matplotlib")
+    p = client.post("/api/projects", json={"name": "img", "root": str(client.root)}).json()
+    before = snapshot(client.root)
+    j = wait(client, client.post(f"/api/projects/{p['id']}/run", json={
+        "task": "stats_summary", "params": {"time": 1.5, "image_fields": "velocity"}}).json()["id"])
+    assert j["status"] == "done", client.get(f"/api/jobs/{j['id']}/log").json()["text"]
+    assert snapshot(client.root) == before  # the case folders are only read
+    run = client.get(f"/api/projects/{p['id']}/runs").json()[0]
+    per_case = ["field_Velocity_Magnitude.png", "timeseries_stats.png"]
+    assert run["images"] == sorted([f"{c}/images/{f}" for c in ("R1/caseA", "R1/caseB", "R2/caseA") for f in per_case]
+                                   + ["images/summary_table.png"])
+    r = client.get(f"/api/projects/{p['id']}/file", params={"path": f"{run['path']}/R1/caseA/images/{per_case[0]}"})
+    assert r.status_code == 200 and r.headers["content-type"] == "image/png" and r.content[:4] == b"\x89PNG"
+    url = f"/api/projects/{p['id']}/images/zip"
+    logout(client)  # guests may look at results
+    r = client.get(url, params={"run": run["name"]})
+    assert r.status_code == 200 and f'filename="{p["id"]}_images.zip"' in r.headers["content-disposition"]
+    root = f"{p['id']}_images"
+    # two cases are called caseA: their folders carry the whole id; the run's own table sits at the top
+    assert sorted(zipfile.ZipFile(io.BytesIO(r.content)).namelist()) == sorted(
+        [f"{root}/{c}/{f}" for c in ("R1_caseA", "caseB", "R2_caseA") for f in per_case] + [f"{root}/summary_table.png"])
+    one = client.get(url, params={"run": run["name"], "name": per_case[0], "case": ["R1/caseB", "R2/caseA"]})
+    assert f'filename="{root}_field_Velocity_Magnitude.zip"' in one.headers["content-disposition"]
+    # of the cases asked for only one is called caseA: its folder name is enough
+    assert zipfile.ZipFile(io.BytesIO(one.content)).namelist() == [f"{root}/caseB/{per_case[0]}", f"{root}/caseA/{per_case[0]}"]
+    assert client.get(url, params={"run": run["name"], "name": "nothing.png"}).status_code == 404
+    assert client.get(url, params={"run": "nope"}).status_code == 404
+    assert client.get(url, params={"run": "../project.json"}).status_code in (403, 404)
+    # a newer run of one case without images: the older run still provides them; with images: it wins
+    login(client, "tester")
+    j2 = wait(client, client.post(f"/api/projects/{p['id']}/run", json={
+        "task": "stats_summary", "cases": ["R1/caseB"], "params": {"time": 1.5, "images": False}}).json()["id"])
+    newer = Path(j2["run_dir"])
+    assert not (newer / "R1" / "caseB" / "images").exists() and not (newer / "images").exists()
+    both = client.get(url, params={"run": [newer.name, run["name"]], "case": ["R1/caseB"], "name": per_case[1]})
+    assert zipfile.ZipFile(io.BytesIO(both.content)).namelist() == [f"{root}/caseB/{per_case[1]}"]
+    (newer / "R1" / "caseB" / "images").mkdir()
+    (newer / "R1" / "caseB" / "images" / "field_New.png").write_bytes(b"png")
+    both = client.get(url, params={"run": [newer.name, run["name"]], "case": ["R1/caseB"]})
+    assert zipfile.ZipFile(io.BytesIO(both.content)).namelist() == [f"{root}/summary_table.png", f"{root}/caseB/field_New.png"]
+
+
+def test_reactor_of_each_case(client, tmp_path, monkeypatch):
+    """A calculation runs only on cases whose reactor is named: chosen from the Mixing Lab list
+    or typed in, kept per case (uid) for later runs and other projects, passed on to the script."""
+    import csv
+    listed = tmp_path / "reactors.csv"
+
+    def write(first: str) -> None:
+        listed.write_text("reactor_id,reactor_name,owner,tag,location,type,scale,D_tank_m,impeller_type,V_L_min,V_L_max,V_L\n"
+                          f"RX-001,{first},Cambrex,R-1,Charles City,Batch,Manufacturing,1.37,Hydrofoil,777,4154,4542\n"
+                          "RX-002,Lab 2 L,Takeda,,Boston,Batch,Lab,0.13,Pitched blade,,,2\n"
+                          ",No id,Takeda,,Boston,Batch,Lab,0.1,,,,1\n")
+
+    write("Cambrex R-1")
+    monkeypatch.setattr(config, "REACTORS_CSV", listed)
+    monkeypatch.setattr(config, "REQUIRE_REACTOR", True)
+    r = client.get("/api/reactors").json()
+    assert r["required"] is True and r["error"] is None and [x["id"] for x in r["reactors"]] == ["RX-001", "RX-002"]
+    assert r["reactors"][0] == {"id": "RX-001", "name": "Cambrex R-1", "owner": "Cambrex", "tag": "R-1", "location": "Charles City",
+                                "type": "Batch", "scale": "Manufacturing", "impeller": "Hydrofoil", "volume_l": 4154.0,
+                                "min_volume_l": 777.0, "tank_diameter_m": 1.37}
+    assert r["reactors"][1]["volume_l"] == 2.0  # no maximum given: the nominal volume
+    p = client.post("/api/projects", json={"name": "rx", "root": str(client.root)}).json()
+    pid = p["id"]
+    assert [c["reactor"] for c in p["cases"]] == [None, None, None]
+    run = lambda **body: client.post(f"/api/projects/{pid}/run", json={"task": "stats_summary", "params": {"time": 1.5, "images": False}, **body})  # noqa: E731
+    r = run()
+    assert r.status_code == 422 and "3 of 3 case(s) have no reactor" in r.json()["detail"] and "R1/caseA" in r.json()["detail"]
+    assert client.get(f"/api/projects/{pid}/runs").json() == []
+    # from the list (by id), typed in, and typed in as a name of the list (then linked to it)
+    patch = lambda reactors: client.patch(f"/api/projects/{pid}", json={"reactors": reactors})  # noqa: E731
+    p = patch({"R1/caseA": {"id": "RX-001", "name": "ignored"}, "R1/caseB": {"name": "  My   glass\treactor "}}).json()
+    assert [c["reactor"] for c in p["cases"]] == [{"name": "Cambrex R-1", "id": "RX-001"}, {"name": "My glass reactor", "id": None}, None]
+    assert patch({"R2/caseA": {"name": "lab 2 l"}}).json()["cases"][2]["reactor"] == {"name": "Lab 2 L", "id": "RX-002"}
+    assert patch({"R2/caseA": None}).json()["cases"][2]["reactor"] is None  # only the cases named change
+    assert [c["reactor"] is not None for c in client.get(f"/api/projects/{pid}").json()["cases"]] == [True, True, False]
+    for bad in ({"R1/caseA": {"id": "RX-999"}}, {"nope": {"name": "x"}}, {"R1/caseA": {"name": "x" * 81}}):
+        assert patch(bad).status_code == 422, bad
+    assert patch({"R1/caseA": {"name": ""}}).json()["cases"][0]["reactor"] is None  # an empty name = none
+    patch({"R1/caseA": {"id": "RX-001"}})
+    # the cases with a reactor run, and the script is told their names
+    r = run()
+    assert r.status_code == 422 and "1 of 3 case(s)" in r.json()["detail"] and "R2/caseA" in r.json()["detail"]
+    j = wait(client, run(cases=["R1/caseA", "R1/caseB"]).json()["id"])
+    assert j["status"] == "done", client.get(f"/api/jobs/{j['id']}/log").json()["text"]
+    assert j["params"]["reactors"] == {"R1/caseA": "Cambrex R-1", "R1/caseB": "My glass reactor"}
+    a = j["commands"][0]["argv"]
+    assert "--case-reactor=R1/caseA=Cambrex R-1" in a and "--case-reactor=R1/caseB=My glass reactor" in a
+    with open(Path(j["run_dir"]) / "batch_summary_settings.csv", newline="") as fh:
+        assert [(x["case"], x["Reactor"]) for x in csv.DictReader(fh)] == [("R1/caseA", "Cambrex R-1"), ("R1/caseB", "My glass reactor")]
+    # the reactor belongs to the case: another project on the same folders has it, a rediscovery keeps it
+    other = client.post("/api/projects", json={"name": "rx2", "root": str(client.root / "R1")}).json()
+    assert [c["reactor"] and c["reactor"]["name"] for c in other["cases"]] == ["Cambrex R-1", "My glass reactor"]
+    assert [c["reactor"] is not None for c in client.post(f"/api/projects/{pid}/rediscover").json()["cases"]] == [True, True, False]
+    assert {c["name"]: c["reactor"] and c["reactor"]["name"] for c in client.get("/api/cases", params={"details": False}).json()
+            if "R1" in c["path"]} == {"caseA": "Cambrex R-1", "caseB": "My glass reactor"}
+    # a reactor renamed in the list is shown under its new name; without the list the stored name stays
+    write("Cambrex R-1 (new agitator)")
+    assert client.get(f"/api/projects/{pid}").json()["cases"][0]["reactor"] == {"name": "Cambrex R-1 (new agitator)", "id": "RX-001"}
+    listed.unlink()
+    assert client.get("/api/reactors").json()["reactors"] == [] and "cannot be read" in client.get("/api/reactors").json()["error"]
+    assert client.get(f"/api/projects/{pid}").json()["cases"][0]["reactor"] == {"name": "Cambrex R-1", "id": "RX-001"}
+    assert patch({"R2/caseA": {"name": "Typed without a list"}}).json()["cases"][2]["reactor"]["id"] is None
+    # single-case projects name the reactor with --reactor; per-case jobs of other scripts in their images step
+    from app import tasks as T
+    one = T.STATS.build({"id": "s", "single": True, "root": "/r/a"}, [{"id": "a", "path": "/r/a", "reactor": "-5 L flask"}],
+                        T.coerce(T.STATS, {}), tmp_path)[0]["argv"]
+    assert "--reactor=-5 L flask" in one and not any(x.startswith("--case-reactor") for x in one)
+    ua = T.UA.build({"id": "s", "single": False, "root": "/r"}, [{"id": "a", "path": "/r/a", "reactor": "R-9"}], T.coerce(T.UA, {}), tmp_path)
+    assert "--case-reactor=a=R-9" in ua[-1]["argv"] and not any(x.startswith(("--reactor", "--case-reactor")) for x in ua[0]["argv"])
+    # guests neither see the list nor change a reactor
+    logout(client)
+    assert client.get("/api/reactors").status_code == 401 and patch({"R2/caseA": None}).status_code == 401
+    assert client.get(f"/api/projects/{pid}").json()["cases"][2]["reactor"]["name"] == "Typed without a list"
 
 
 def test_task_values_are_checked_and_relocated_cases_keep_their_folder():
@@ -998,6 +1166,99 @@ def test_multi_block_volume(tmp_path):
     assert p["data"].shape == (5, 6) and np.array_equal(p["data"], full[1])
 
 
+def write_vtu(path: Path, origin, spacing: float, cells: np.ndarray, arrays: dict, t: float, flat: int | None = None) -> None:
+    """One block of M-Star's refined-lattice output: voxels (flat = axis of a 2D slice: pixels) at the
+    integer positions `cells` (n, 3) of a grid with this origin and spacing; raw appended, UInt64 lengths."""
+    live = [a for a in range(3) if a != flat]
+    corners = np.array([[(c >> i) & 1 for i in range(len(live))] for c in range(2 ** len(live))])
+    pts = np.zeros((len(cells), len(corners), 3))
+    pts[:, :, live] = cells[:, None, live] + corners[None]
+    pts = (np.asarray(origin) + pts * spacing).reshape(-1, 3).astype("<f4")
+    n, k = len(cells), len(corners)
+    blobs = [pts.tobytes(), np.arange(n * k, dtype="<i4").tobytes(), (np.arange(n, dtype="<i4") * k + k).tobytes(),
+             np.full(n, 11 if k == 8 else 8, "u1").tobytes()]
+    tags, off = [], sum(8 + len(b) for b in blobs)
+    for name, a in arrays.items():
+        a = np.asarray(a, "<f4")
+        tags.append(f'<DataArray type="Float32" Name="{name}" NumberOfComponents="{1 if a.ndim == 1 else a.shape[1]}" '
+                    f'format="appended" offset="{off}"/>')
+        blobs.append(a.tobytes())
+        off += 8 + len(blobs[-1])
+    o = [0, 8 + len(blobs[0]), 16 + len(blobs[0]) + len(blobs[1]), 24 + len(blobs[0]) + len(blobs[1]) + len(blobs[2])]
+    xml = (f'<?xml version="1.0"?>\n<VTKFile type="UnstructuredGrid" version="1.0" byte_order="LittleEndian" header_type="UInt64">\n'
+           f'<UnstructuredGrid Origin="{origin[0]} {origin[1]} {origin[2]}" Spacing="{spacing} {spacing} {spacing}">\n'
+           f'<FieldData><DataArray type="Float64" Name="TIME" NumberOfTuples="1" format="ascii">{t}</DataArray></FieldData>\n'
+           f'<Piece NumberOfPoints="{len(pts)}" NumberOfCells="{n}">\n<CellData>{"".join(tags)}</CellData>\n'
+           f'<Points><DataArray type="Float32" NumberOfComponents="3" format="appended" offset="{o[0]}"/></Points>\n'
+           f'<Cells><DataArray type="Int32" Name="connectivity" format="appended" offset="{o[1]}"/>'
+           f'<DataArray type="Int32" Name="offsets" format="appended" offset="{o[2]}"/>'
+           f'<DataArray type="UInt8" Name="types" format="appended" offset="{o[3]}"/></Cells>\n'
+           f'</Piece>\n</UnstructuredGrid>\n<AppendedData encoding="raw">_')
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(xml.encode() + b"".join(np.uint64(len(b)).tobytes() + b for b in blobs)
+                     + b"</AppendedData>\n</VTKFile>\n")
+
+
+def test_refined_lattice_vtu(tmp_path, monkeypatch):
+    """A lattice with a refinement zone is written as .vtu blocks of voxels, one per level (and GPU):
+    they read as one grid at the finest spacing, a coarse cell filling 2 x 2 x 2 of its samples."""
+    from app import cases, vtkio
+    monkeypatch.setattr(config, "CACHE_DIR", tmp_path / "cache")
+    case = tmp_path / "case"
+    grid = lambda nx, ny, nz: np.array([(i, j, k) for i in range(nx) for j in range(ny) for k in range(nz)])  # noqa: E731
+    coarse, fine = grid(2, 2, 2), grid(4, 4, 4)[1:]  # x 0..0.04 at 0.02 m, x 0.04..0.08 at 0.01 m less one (solid) cell
+    value = lambda cells, o, sp: 1 + 1000 * (o + (cells[:, 0] + 0.5) * sp) + 10 * cells[:, 1] + cells[:, 2]  # noqa: E731
+
+    def frame(t: float) -> Path:
+        for b, cells, o, sp in ((0, coarse, 0.0, 0.02), (1, fine, 0.04, 0.01)):
+            p = value(cells, o, sp) + t
+            write_vtu(case / "out" / "Output" / "Volume" / f"block{b}" / f"Volume.{t:.5e}.vtu", (o, 0.0, 0.0), sp, cells,
+                      {"Pressure (Pa)": p, "Velocity Vector (m/s)": np.stack([p, 0 * p, 0 * p], axis=1)}, t)
+        return case / "out" / "Output" / "Volume" / "block0" / f"Volume.{t:.5e}.vtu"
+    f = frame(1.0)
+    frame(2.0)
+    h = vtkio.header(f)
+    assert h["extent"] == [0, 8, 0, 4, 0, 4] and h["spacing"] == pytest.approx([0.01] * 3) and h["levels"] == [0.02, 0.01]
+    want = np.full((4, 4, 8), np.nan, np.float32)  # (z, y, x) samples of the 0.01 m grid
+    for cells, o, sp, fac in ((coarse, 0.0, 0.02, 2), (fine, 0.04, 0.01, 1)):
+        for (i, j, k), v in zip(cells, value(cells, o, sp) + 1.0):
+            x0 = int(round(o / 0.01)) + i * fac
+            want[k * fac:(k + 1) * fac, j * fac:(j + 1) * fac, x0:x0 + fac] = v
+    arr = vtkio.volume_array(f, "Pressure (Pa)")
+    assert arr.shape == (4, 4, 8) and np.array_equal(np.asarray(arr), want, equal_nan=True)
+    assert np.isnan(want[0, 0, 4]) and np.isnan(arr[0, 0, 4]) and arr[3, 1, 6] == want[3, 1, 6]
+    assert np.array_equal(arr[1:, ::2, 1::3], want[1:, ::2, 1::3], equal_nan=True)
+    assert np.array_equal(arr[[0, 3, 2], [1, 2, 0], [0, 7, 3]], want[[0, 3, 2], [1, 2, 0], [0, 7, 3]])
+    vec = vtkio.volume_array(f, "Velocity Vector (m/s)")
+    assert vec.shape == (4, 4, 8, 3) and np.array_equal(vec[2, :, :, 0], want[2], equal_nan=True)
+    for axis, pos, ref in ((2, 0.025, want[2]), (0, 0.045, want[:, :, 4].T), (1, 0.005, want[:, 0])):
+        p = vtkio.extract_plane(f, "Pressure (Pa)", "mag", axis, pos)
+        assert np.array_equal(p["data"], ref, equal_nan=True) and p["time"] == 1.0
+    # the mean is weighted by the cell volume: a coarse cell counts 8 fine ones
+    cv, fv = value(coarse, 0.0, 0.02) + 1.0, value(fine, 0.04, 0.01) + 1.0
+    m = vtkio.volume_mean(f, "Pressure (Pa)", "mag")
+    assert m["mean"] == pytest.approx((8 * cv.sum() + fv.sum()) / (8 * len(cv) + len(fv)))
+    assert m["n_cells"] == 71 and m["fluid_volume"] == pytest.approx(8 * 0.02 ** 3 + 63 * 0.01 ** 3)
+    pt = vtkio.point_value(f, "Pressure (Pa)", "mag", [0.031, 0.011, 0.025])  # inside the coarse cell (1, 0, 1)
+    assert pt["value"] == pytest.approx(1 + 30 + 0 + 1 + 1.0)
+    b = vtkio.fluid_bounds(f)
+    assert b["lo"] == pytest.approx([0.01, 0.005, 0.005]) and b["hi"] == pytest.approx([0.075, 0.035, 0.035])  # cell centres
+    # a 2D slice of the same lattice: pixels, the blocks of both levels in one plane
+    for b_, cells, o, sp in ((0, grid(2, 2, 1), 0.0, 0.02), (1, grid(4, 4, 1), 0.04, 0.01)):
+        write_vtu(case / "out" / "Output" / "SliceZ_0.015" / f"block{b_}" / "Slice.1.00000e+00.vtu", (o, 0.0, 0.015), sp,
+                  cells, {"Pressure (Pa)": value(cells, o, sp)}, 1.0, flat=2)
+    s = vtkio.extract_plane(case / "out" / "Output" / "SliceZ_0.015" / "block0" / "Slice.1.00000e+00.vtu",
+                            "Pressure (Pa)", "mag", None, None)
+    assert s["axis"] == 2 and s["pos"] == pytest.approx(0.015) and s["data"].shape == (4, 8)
+    assert s["data"][3, 1] == pytest.approx(1 + 10 + 10) and s["data"][3, 7] == pytest.approx(1 + 75 + 30)
+    kinds = {k["kind"]: k for k in cases.inventory(case)["kinds"]}
+    assert (kinds["Volume"]["type"], kinds["Volume"]["times"], kinds["Volume"]["levels"]) == ("volume", [1.0, 2.0], [0.02, 0.01])
+    assert (kinds["SliceZ_0.015"]["type"], kinds["SliceZ_0.015"]["slice_axis"]) == ("slice", 2)
+    assert kinds["SliceZ_0.015"]["slice_pos"] == pytest.approx(0.015)
+    # the mesh of a block is the same in every time step: one index per block, shared by the frames
+    assert len(list((tmp_path / "cache" / "vtuidx").glob("*.npy"))) == 4
+
+
 def test_delete_run(client):
     p = client.post("/api/projects", json={"name": "dr", "root": str(client.root)}).json()
     run = config.PROJECTS_DIR / p["id"] / "runs" / "20260101-000000_stats_summary"
@@ -1607,3 +1868,257 @@ def test_movie(client):
     assert client.post(f"/api/movie/{b}/finish").status_code == 422
     assert not (config.CACHE_DIR / "movie" / b).exists()
     assert client.post("/api/movie", json={"fps": 0}).status_code == 422
+
+
+# --------------------------------------------------------------------------- PIMC workflow
+
+def _pimc_inputs(case: Path, times=(1.0, 2.0)) -> None:
+    """What the PIMC workflow reads besides the Volume frames of make_case."""
+    for name in ("Tank.stl", "Moving Body.stl", "Fluid Height Box.stl"):
+        pv.Cube().save(case / name)
+    out = case / "out" / "Output"
+    for ti in times:
+        write_vti(out / "Volume" / "block0" / f"Volume.{ti:.5e}.vti", (6, 5, 4), (0, 0, 0), True, ti)
+        img = pv.read(out / "Volume" / "block0" / f"Volume.{ti:.5e}.vti")
+        img.cell_data["Energy Dissipation Rate (W/kg)"] = np.ones(img.n_cells, np.float32)
+        img.cell_data["Volume Fraction (-)"] = np.ones(img.n_cells, np.float32)
+        w = vtk.vtkXMLImageDataWriter()
+        w.SetFileName(str(out / "Volume" / "block0" / f"Volume.{ti:.5e}.vti"))
+        w.SetInputData(img)
+        w.SetDataModeToAppended()
+        w.EncodeAppendedDataOff()
+        w.SetCompressorTypeToNone()
+        w.SetHeaderTypeToUInt64()
+        w.Write()
+        d = out / "VolumeMovingBody_Moving Body" / "block0"
+        d.mkdir(parents=True, exist_ok=True)
+        pv.Sphere(radius=0.01).save(d / f"Moving Body Output Mesh.{ti:.5e}.vtp")
+
+
+@pytest.fixture
+def pimc(client, tmp_path, monkeypatch):
+    """The client with a stand-in for pimc_workflow.py: `plan` is answered by the real script
+    (it needs no more than the standard library), `run` writes the progress file and a summary."""
+    if not config.PIMC.is_file():
+        pytest.skip("PIMC_Purdue/pimc_workflow.py is not installed")
+    fake = tmp_path / "fake_pimc.py"
+    fake.write_text(
+        "import json, runpy, sys, time, pathlib\n"
+        f"REAL = {str(config.PIMC)!r}\n"
+        "if sys.argv[1] == 'plan':\n"
+        "    sys.argv[0] = REAL\n"
+        "    runpy.run_path(REAL, run_name='__main__')\n"
+        "    raise SystemExit(0)\n"
+        "a = sys.argv\n"
+        "case, out, prog = pathlib.Path(a[2]), pathlib.Path(a[a.index('--output-dir') + 1]), pathlib.Path(a[a.index('--progress') + 1])\n"
+        "def write(state, frac, status):\n"
+        "    prog.write_text(json.dumps({'version': 1, 'state': state, 'fraction': frac, 'eta_s': 5, 'updated': time.time(),\n"
+        "        'stages': [{'id': 'optimize', 'label': 'Optimise compartments', 'status': status, 'fraction': frac, 'detail': 'generation 3 of 10'}],\n"
+        "        'series': [{'id': 'optimize', 'label': 'IQR', 'x_label': 'generation', 'points': [[1, 5.0], [2, 4.5]]}]}))\n"
+        "write('running', 0.4, 'running')\n"
+        "time.sleep(float((case / 'sleep.txt').read_text()) if (case / 'sleep.txt').exists() else 0)\n"
+        "if (case / 'fail.txt').exists():\n"
+        "    sys.exit(7)\n"
+        "(out / 'pimc_summary.csv').write_text('case,Snapshot time [s]\\n%s,%s\\n' % (case.name, a[a.index('--time') + 1]))\n"
+        "(out / 'args.json').write_text(json.dumps(a[1:]))\n"
+        "write('done', 1.0, 'done')\n")
+    monkeypatch.setattr(config, "PIMC", fake)
+    monkeypatch.setattr(config, "PIMC_PY", sys.executable)
+    for case in ("R1/caseA", "R1/caseB", "R2/caseA"):
+        _pimc_inputs(client.root / case)
+    return client
+
+
+def test_pimc_plan_lists_the_batch_and_its_common_time(pimc):
+    client = pimc
+    # caseB stopped earlier and has one frame more at an odd time: only 1 and 2 s are shared
+    _pimc_inputs(client.root / "R1" / "caseA", times=(1.0, 2.00002, 3.0))
+    (client.root / "R1" / "caseA" / "out" / "Output" / "Volume" / "block0" / "Volume.2.00000e+00.vti").unlink()
+    p = client.post("/api/projects", json={"name": "pb", "root": str(client.root)}).json()
+    (client.root / "R1" / "later_case" / "out" / "Stats").mkdir(parents=True)  # simulated after the project was made
+    (client.root / "R1" / "notes").mkdir()
+    t = next(t for t in client.get("/api/tasks").json() if t["id"] == "pimc")
+    assert t["label"] == "PIMC Workflow" and t["job_per_case"] is True
+    plan = client.get(f"/api/projects/{p['id']}/pimc/plan").json()
+    # the folder holding most selected cases is proposed; folders of the project are offered
+    assert plan["folder"] == str(client.root / "R1") and plan["inside_project"]
+    assert [(f["path"], f["cases"]) for f in plan["folders"]] == [(str(client.root / "R1"), 2), (str(client.root / "R2"), 1)]
+    assert [c["id"] for c in plan["cases"]] == ["R1/caseA", "R1/caseB"] and all(c["ready"] for c in plan["cases"])
+    assert plan["common_times"] == [1.0, 2.00002] and plan["time"] == 2.00002 and plan["problems"] == []
+    a = plan["cases"][0]
+    assert a["frames"] == 3 and a["last_time"] == 3.0 and a["frame"]["time"] == 2.00002
+    assert a["cleanup"]["volume"]["files"] == 2 and a["cleanup"]["all"]["files"] == 2 + 2  # + the two slice frames
+    assert a["cleanup"]["allowed"] is True and a["solver"]["state"] == "no log"
+    # a case folder that is not a case of the project yet is named, not run
+    assert plan["unlisted"] == ["later_case"]
+    # the time point wanted; one that not every case has is refused with the ones they share
+    assert client.get(f"/api/projects/{p['id']}/pimc/plan", params={"time": 1}).json()["time"] == 1.0
+    odd = client.get(f"/api/projects/{p['id']}/pimc/plan", params={"time": 3}).json()
+    assert odd["time"] is None and "1, 2.00002" in odd["problems"][0]
+    # only the ticked cases must share the time point
+    one = client.get(f"/api/projects/{p['id']}/pimc/plan", params={"cases": ["R1/caseA"]}).json()
+    assert one["time"] == 3.0 and [c["selected"] for c in one["cases"]] == [True, False]
+    # another folder of the project; one outside it; what the workflow cannot run on
+    r2 = client.get(f"/api/projects/{p['id']}/pimc/plan", params={"folder": str(client.root / "R2")}).json()
+    assert [c["id"] for c in r2["cases"]] == ["R2/caseA"] and r2["time"] == 2.0
+    out = client.get(f"/api/projects/{p['id']}/pimc/plan", params={"folder": str(client.root)}).json()
+    assert out["cases"] == [] and "no case of the project" in out["problems"][0]
+    assert client.get(f"/api/projects/{p['id']}/pimc/plan", params={"folder": "/etc"}).status_code == 403
+    (client.root / "R2" / "caseA" / "Tank.stl").unlink()
+    r2 = client.get(f"/api/projects/{p['id']}/pimc/plan", params={"folder": str(client.root / "R2")}).json()
+    assert not r2["cases"][0]["ready"] and "Tank.stl" in r2["cases"][0]["problems"][0]
+    bad = client.post(f"/api/projects/{p['id']}/run", json={"task": "pimc", "cases": ["R2/caseA"]})
+    assert bad.status_code == 422 and "Tank.stl" in bad.json()["detail"]
+    assert client.get(f"/api/projects/{p['id']}/runs").json() == []  # nothing was started
+
+
+def test_pimc_runs_one_job_per_case_side_by_side(pimc, monkeypatch):
+    client = pimc
+    monkeypatch.setattr(config, "MAX_PARALLEL_JOBS", 2)
+    for case in ("R1/caseA", "R1/caseB", "R2/caseA"):
+        (client.root / case / "sleep.txt").write_text("2.5")
+    (client.root / "R1" / "caseB" / "fail.txt").write_text("")
+    p = client.post("/api/projects", json={"name": "pj", "root": str(client.root)}).json()
+    # a job of another calculation: the per-case jobs do not wait behind it, nor it behind them
+    script = client.root / "slow.py"
+    script.write_text("import time\ntime.sleep(2.5)\n")
+    other = client.post(f"/api/projects/{p['id']}/run", json={
+        "task": "custom_script", "cases": ["R2/caseA"], "params": {"script": str(script), "args": ""}}).json()
+    j = client.post(f"/api/projects/{p['id']}/run", json={
+        "task": "pimc", "params": {"cleanup": "volume", "population": 50, "generations": 2, "workers": 3, "min_share": 0.5},
+        "label": "batch 7"}).json()
+    assert len(j["batch"]) == 3 and j["id"] == j["batch"][0]
+    time.sleep(1.2)
+    js = {x["id"]: x for x in client.get("/api/jobs", params={"project": p["id"]}).json()}
+    batch = [js[i] for i in j["batch"]]
+    assert [x["label"] for x in batch] == ["batch 7: caseA", "batch 7: caseB", "batch 7: caseA #2"]
+    assert [x["params"]["cases"] for x in batch] == [["R1/caseA"], ["R1/caseB"], ["R2/caseA"]]
+    assert len({x["run_dir"] for x in batch}) == 3
+    assert [x["status"] for x in batch] == ["running", "running", "queued"]  # two at a time
+    assert js[other["id"]]["status"] == "running"
+    # what the script reports about itself, for the list and for one job
+    prog = client.get("/api/jobs/progress", params={"project": p["id"]}).json()
+    assert prog[batch[0]["id"]] == {"fraction": 0.4, "eta_s": 5, "stage": "Optimise compartments", "detail": "generation 3 of 10"}
+    assert batch[2]["id"] not in prog and other["id"] not in prog
+    one = client.get(f"/api/jobs/{batch[0]['id']}/progress").json()
+    assert one["status"] == "running" and one["progress"]["stages"][0]["status"] == "running"
+    assert one["progress"]["series"][0]["points"] == [[1, 5.0], [2, 4.5]]
+    assert client.get(f"/api/jobs/{other['id']}/progress").json()["progress"] is None
+    assert client.get("/api/jobs/nope/progress").status_code == 404
+    done = [wait(client, i) for i in j["batch"]]
+    assert [x["status"] for x in done] == ["done", "failed", "done"]
+    # every job got the batch's common time point and the settings
+    a = json.loads((Path(done[0]["run_dir"]) / "R1" / "caseA" / "args.json").read_text())
+    assert a[:2] == ["run", str(client.root / "R1" / "caseA")]
+    assert float(a[a.index("--time") + 1]) == 2.0 and float(a[a.index("--time-tol") + 1]) == pytest.approx(0.02)
+    assert a[a.index("--cleanup") + 1] == "volume" and a[a.index("--population") + 1] == "50"
+    assert a[a.index("--workers") + 1] == "3" and "--keep-vtk" not in a and "--no-raw-plots" not in a
+    assert float(a[a.index("--min-share") + 1]) == 0.005  # per cent on the form, a share for the script
+    assert done[0]["params"]["params"]["time"] == 2.0
+    # hosted mode: the root-installed launcher supplies interpreter and script, the job the arguments
+    cmd = done[0]["commands"][0]["argv"]
+    assert jobs.launcher_argv("pimc", cmd, "ann")[-len(cmd) + 1:] == ["--", *cmd[2:]] and cmd[2] == "run"
+    assert jobs.launcher_argv("pimc", cmd, "ann")[jobs.launcher_argv("pimc", cmd, "ann").index("--task") + 1] == "pimc"
+    # the stage the failed job's script left open ended with the job
+    failed = client.get(f"/api/jobs/{done[1]['id']}/progress").json()["progress"]
+    assert failed["state"] == "failed" and failed["stages"][0]["status"] == "failed"
+    assert client.get(f"/api/jobs/{done[0]['id']}/progress").json()["progress"]["state"] == "done"
+    runs = client.get(f"/api/projects/{p['id']}/runs").json()
+    assert sum(r["task"] == "pimc" for r in runs) == 3
+    assert "R1/caseA/pimc_summary.csv" in next(r for r in runs if r["job_id"] == done[0]["id"])["csvs"]
+    wait(client, other["id"])
+
+
+def test_task_missing_from_the_launcher_configuration(client, tmp_path, monkeypatch):
+    """Hosted mode: a calculation newer than /etc/mstar_post/helper.conf is refused with what to do."""
+    conf = tmp_path / "helper.conf"
+    conf.write_text(json.dumps({"tasks": {"stats_summary": ["python3", "x.py"]}}))
+    monkeypatch.setenv("MSTAR_POST_HELPER_CONF", str(conf))
+    assert jobs.launcher_missing("pimc", "ann") is None  # direct mode: no launcher involved
+    monkeypatch.setattr(config, "HELPER_MODE", "sudo")
+    assert "update_helpers.sh" in jobs.launcher_missing("pimc", "ann")
+    assert jobs.launcher_missing("dispersion", "ann") is None  # shares the stats_summary launcher
+    assert jobs.launcher_missing("pimc", auth.server_account()) is None  # runs without the launcher
+    conf.write_text(json.dumps({"tasks": {"pimc": ["python3", "x.py"]}}))
+    assert jobs.launcher_missing("pimc", "ann") is None
+
+
+def test_pimc_cleanup_is_left_out_while_a_solver_of_the_batch_runs(monkeypatch):
+    """The time point the cases share is then not the end of the simulations: deleting the other
+    frames would take the final frames of the cases that have finished."""
+    from app import pimc as P, tasks as T
+    cases = [{"id": "a", "path": "/r/a"}, {"id": "b", "path": "/r/b"}]
+    row = {"name": "a", "path": "/r/a", "problems": [], "solver": {"state": "complete"}}
+    plan = {"cases": [row, {**row, "name": "b", "path": "/r/b", "solver": {"state": "running"}}],
+            "common_times": [1.0, 2.0], "time": 2.0, "tolerance": 0.02, "problems": []}
+    monkeypatch.setattr(P, "plan", lambda paths, only=None, time=None: plan)
+    out = T._pimc_prepare({"id": "x"}, cases, T.coerce(T.PIMC, {}))
+    assert (out["time"], out["time_tol"], out["cleanup"]) == (2.0, 0.02, "none") and "still running" in out["cleanup_note"]
+    plan["cases"][1]["solver"]["state"] = "complete"
+    out = T._pimc_prepare({"id": "x"}, cases, T.coerce(T.PIMC, {}))
+    assert out["cleanup"] == "all" and "cleanup_note" not in out  # the default the task was asked for
+    assert T.coerce(T.PIMC, {"cleanup": "none"})["cleanup"] == "none"
+    for bad in ({"cleanup": "everything"}, {"population": 5}, {"workers": 0}, {"min_share": 25}, {"time": -1}):
+        with pytest.raises(Exception) as e:
+            T.coerce(T.PIMC, bad)
+        assert e.value.status_code == 422, bad
+
+
+def test_pimc_export_zips_json_files_and_figures(pimc):
+    """One zipped folder with the JSON files and figures of PIMC runs: a folder per case, the
+    newest run named first wins for a case, tables and logs stay out."""
+    import io
+    import zipfile
+    client = pimc
+    p = client.post("/api/projects", json={"name": "px", "root": str(client.root)}).json()
+    j = client.post(f"/api/projects/{p['id']}/run", json={"task": "pimc", "params": {"cleanup": "none"}}).json()
+    runs = [Path(wait(client, i)["run_dir"]) for i in j["batch"]]
+    for k, (run, case) in enumerate(zip(runs, ("R1/caseA", "R1/caseB", "R2/caseA"))):
+        out = run / case
+        (out / "args.json").unlink()  # written by the stand-in script only
+        (out / "results" / "mesh_compart").mkdir(parents=True)
+        (out / "results" / "flow_matrices.json").write_text(json.dumps({"volumes": [k]}))
+        (out / "results" / "best_individual.json").write_text("{}")
+        (out / "results" / "compartments.png").write_bytes(b"png" + bytes([k]))
+        (out / "results" / "compartments.pdf").write_bytes(b"%PDF")
+        (out / "results" / "mesh_compart" / "mesh_compart.vti").write_bytes(b"vti")
+        (out / f"flow_matrices_{Path(case).name}.json").write_text("{}")
+        (out / "logs").mkdir()
+        (out / "logs" / "optimization.log").write_text("log")
+    url = f"/api/projects/{p['id']}/pimc/zip"
+    r = client.get(url, params={"run": [x.name for x in runs]})
+    assert r.status_code == 200 and r.headers["content-type"] == "application/zip" and "content-encoding" not in r.headers
+    assert f'filename="{p["id"]}_PIMC.zip"' in r.headers["content-disposition"]
+    z = zipfile.ZipFile(io.BytesIO(r.content))
+    assert z.testzip() is None
+    root = f"{p['id']}_PIMC"
+    # two cases are called caseA: their folders carry the whole id; no table, log, .vti, job.json or progress.json
+    assert z.namelist() == [f"{root}/{c}/{f}" for c, tail in (("R1_caseA", "caseA"), ("caseB", "caseB"), ("R2_caseA", "caseA"))
+                            for f in (f"flow_matrices_{tail}.json", "results/best_individual.json",
+                                      "results/compartments.png", "results/flow_matrices.json")]
+    assert json.loads(z.read(f"{root}/caseB/results/flow_matrices.json")) == {"volumes": [1]}
+    assert z.getinfo(f"{root}/caseB/results/compartments.png").compress_type == zipfile.ZIP_STORED
+    # the PDF figures on request; one run = one case folder, named in the file
+    one = client.get(url, params={"run": runs[1].name, "pdf": True})
+    assert f'filename="{p["id"]}_PIMC_caseB.zip"' in one.headers["content-disposition"]
+    assert f"{root}/caseB/results/compartments.pdf" in zipfile.ZipFile(io.BytesIO(one.content)).namelist()
+    # a case made again: the run named first is the one exported
+    again = client.post(f"/api/projects/{p['id']}/run", json={"task": "pimc", "cases": ["R1/caseB"], "params": {"cleanup": "none"}}).json()
+    newer = Path(wait(client, again["id"])["run_dir"])
+    (newer / "R1" / "caseB" / "args.json").unlink()
+    (newer / "R1" / "caseB" / "results").mkdir()
+    (newer / "R1" / "caseB" / "results" / "flow_matrices.json").write_text(json.dumps({"volumes": [9]}))
+    both = zipfile.ZipFile(io.BytesIO(client.get(url, params={"run": [newer.name, runs[1].name]}).content))
+    assert both.namelist() == [f"{root}/caseB/results/flow_matrices.json"]
+    assert json.loads(both.read(f"{root}/caseB/results/flow_matrices.json")) == {"volumes": [9]}
+    # only PIMC runs of this project; a run without results yet
+    other = client.post(f"/api/projects/{p['id']}/run", json={"task": "stats_summary", "params": {"time": 1.5}}).json()
+    stats = Path(wait(client, other["id"])["run_dir"])
+    assert client.get(url, params={"run": stats.name}).status_code == 422
+    assert client.get(url, params={"run": "nope"}).status_code == 404
+    assert client.get(url, params={"run": "../project.json"}).status_code in (403, 404)
+    assert client.get(url).status_code == 422
+    empty = client.post(f"/api/projects/{p['id']}/run", json={"task": "pimc", "cases": ["R2/caseA"], "params": {"cleanup": "none"}}).json()
+    bare = Path(wait(client, empty["id"])["run_dir"])
+    (bare / "R2" / "caseA" / "args.json").unlink()
+    assert client.get(url, params={"run": bare.name}).status_code == 404

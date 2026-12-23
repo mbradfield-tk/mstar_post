@@ -7,6 +7,8 @@ full VTK read (cached).
 from __future__ import annotations
 
 import hashlib
+import io
+import json
 import os
 import re
 import threading
@@ -75,9 +77,20 @@ def _header(path: str, mtime_ns: int, size: int) -> dict:
     m = re.search(r"<Piece([^>]*)>", txt)
     if m:
         a = _attrs(m.group(1))
-        for k in ("NumberOfPoints", "NumberOfPolys"):
+        for k in ("NumberOfPoints", "NumberOfPolys", "NumberOfCells"):
             if k in a:
                 h[k] = int(a[k])
+    m = re.search(r"<UnstructuredGrid([^>]*)>", txt)
+    if m:
+        # M-Star's refined-lattice output: the voxels of one lattice level, with the
+        # origin and spacing of that level's grid (see Refined)
+        a = _attrs(m.group(1))
+        pts = re.search(r"<Points[^>]*>\s*(<DataArray[^>]*>)", txt)
+        conn = re.search(r'<DataArray[^>]*Name="connectivity"[^>]*>', txt)
+        if "Origin" in a and "Spacing" in a and pts and conn and "NumberOfCells" in h:
+            h["ugrid"] = {"origin": [float(v) for v in a["Origin"].split()],
+                          "spacing": [float(v) for v in a["Spacing"].split()],
+                          "points": _attrs(pts.group(1)), "connectivity": _attrs(conn.group(0))}
     for assoc in ("PointData", "CellData"):
         sec = re.search(rf"<{assoc}[^>]*>(.*?)</{assoc}>", txt, re.S)
         if not sec:
@@ -158,6 +171,12 @@ def _merged_header(blocks: tuple[tuple[str, int, int], ...]) -> dict:
 
 def header(path: Path) -> dict:
     h = _single_header(path)
+    if "ugrid" in h:
+        key = []
+        for b in block_files(path) or [path]:
+            st = b.stat()
+            key.append((str(b), st.st_mtime_ns, st.st_size))
+        return _refined_header(tuple(key))
     blocks = block_files(path) if "extent" in h else []
     if not blocks:
         return h
@@ -218,6 +237,16 @@ def _read_full(path: str, name: str, assoc: str) -> np.ndarray:
     return arr
 
 
+def _split_key(key) -> tuple[tuple, tuple]:
+    """An index of a (nz, ny, nx[, c]) view as (the three grid indices, the rest)."""
+    key = key if isinstance(key, tuple) else (key,)
+    if any(k is Ellipsis for k in key):
+        i = key.index(Ellipsis)
+        key = key[:i] + (slice(None),) * (3 - (len(key) - 1)) + key[i + 1:]
+    key = key + (slice(None),) * (3 - len(key))
+    return key[:3], key[3:]
+
+
 class Tiled:
     """Read-only (nz, ny, nx[, c]) view over several blocks; indexing reads only the
     overlapping parts of each block, uncovered samples are NaN (0 for integers)."""
@@ -241,12 +270,7 @@ class Tiled:
         return np.full(shape, fill, self.dtype)
 
     def __getitem__(self, key):
-        key = key if isinstance(key, tuple) else (key,)
-        if any(k is Ellipsis for k in key):
-            i = key.index(Ellipsis)
-            key = key[:i] + (slice(None),) * (3 - (len(key) - 1)) + key[i + 1:]
-        key = key + (slice(None),) * (3 - len(key))
-        idx3, tail = key[:3], key[3:]
+        idx3, tail = _split_key(key)
         if all(isinstance(k, (int, np.integer)) for k in idx3):
             g = [int(k) + (self.shape[d] if k < 0 else 0) for d, k in enumerate(idx3)]
             for off, arr in self.parts:
@@ -294,8 +318,16 @@ class Tiled:
 
 def volume_array(path: Path, name: str):
     """Array as (nz, ny, nx[, ncomp]) - memory-mapped when possible; several blocks
-    (multi-GPU output) as a Tiled view."""
+    (multi-GPU output) as a Tiled view, a refined lattice (.vtu) as a Refined view."""
     h = header(path)
+    if h.get("refined"):
+        r = h["refined"]
+        if find_array(h, name)["assoc"] != "cell":
+            raise ValueError(f"'{name}' is not cell data")
+        dims = grid_dims(h, "cell")
+        return Refined([(p["factor"], p["offset"], _load_index(p["index"]), _ugrid_values(Path(p["path"]), name),
+                         p["spacing"], p["base"]) for p in r["parts"]],
+                       (dims[2], dims[1], dims[0]), r["step"], None if r["thin"] is None else 2 - r["thin"])
     if h.get("blocks"):
         a = find_array(h, name)
         dims = grid_dims(h, a["assoc"])
@@ -335,6 +367,244 @@ def _single_array(path: Path, name: str) -> np.ndarray:
         raise Incomplete(f"{path.name} is not complete (no closing </VTKFile> yet): "
                          "the solver is still writing this time step, try it again in a moment")
     return _read_full(str(path), name, a["assoc"]).reshape(shape)
+
+
+# ------------------------------------------------------------------ refined lattices (.vtu)
+#
+# With refinement zones M-Star writes .vtu instead of .vti: one block per lattice level and GPU,
+# each holding the voxels (2D slices: pixels) of that level that no finer level covers, with the
+# Origin and Spacing of the block's grid. The blocks are shown as one grid at the finest spacing
+# (a coarse cell fills 2^n x 2^n x 2^n of its samples), so every plane, mean and probe of the
+# .vti code works on them.
+
+PLANE_MAX = 6_000_000  # samples of the largest plane of that grid; above it the grid is coarsened by 2, 4, ...
+_INDEX_MAX = 2_000_000_000  # cells of the index grid of one block
+
+
+def _appended(path: Path, h: dict, entry: dict, what: str) -> np.ndarray:
+    """A raw appended array of an XML VTK file as a flat memory map (its length is read from the file)."""
+    if not (h["raw"] and not h["compressed"] and entry.get("format") == "appended"
+            and entry.get("type") in _DTYPES):
+        raise ValueError(f"{path.name}: the {what} are not raw appended data")
+    dt = np.dtype(_DTYPES[entry["type"]])
+    off, hb = h["data_start"] + int(entry["offset"]), h["header_bytes"]
+    with open(path, "rb") as fh:
+        fh.seek(off)
+        head = fh.read(hb)
+    n = int(np.frombuffer(head, "<u8" if hb == 8 else "<u4")[0]) if len(head) == hb else -1
+    if n < 0 or off + hb + n > h["size"]:
+        raise Incomplete(f"{path.name} is not complete (the {what} are not written out yet): "
+                         "the solver is still writing this time step, try it again in a moment")
+    if n < dt.itemsize:
+        return np.zeros(0, dt)
+    return np.memmap(path, dtype=dt, mode="r", offset=off + hb, shape=(n // dt.itemsize,))
+
+
+def _ugrid_values(path: Path, name: str) -> np.ndarray:
+    """Cell array of one refined-lattice block as (cells[, ncomp]), memory-mapped."""
+    h = _single_header(path)
+    a = find_array(h, name)
+    n = h["NumberOfCells"]
+    shape = (n, a["ncomp"]) if a["ncomp"] > 1 else (n,)
+    if not (h["raw"] and not h["compressed"] and a["format"] == "appended" and a["type"] in _DTYPES):
+        raise ValueError(f"{path.name}: '{name}' is not raw appended data")
+    dt = np.dtype(_DTYPES[a["type"]])
+    off = h["data_start"] + a["offset"] + h["header_bytes"]
+    if off + int(np.prod(shape)) * dt.itemsize > h["size"]:
+        raise Incomplete(f"{path.name} is not complete ('{name}' is not written out yet): "
+                         "the solver is still writing this time step, try it again in a moment")
+    return np.memmap(path, dtype=dt, mode="r", offset=off, shape=shape) if n else np.zeros(shape, dt)
+
+
+@lru_cache(maxsize=4096)
+def _ugrid_index(path_s: str, mtime_ns: int, size: int) -> dict:
+    """Where the cells of one refined-lattice block sit on the block's own grid: {lo: first cell
+    (x, y, z) counted from the block origin, shape: (nz, ny, nx) of the index grid, thin: axis of a
+    2D slice or None, index: file of the int32 grid cell number (-1 = no cell)}.
+    A block has the same mesh in every time step, so the grid is built once and kept on disk under
+    a key taken from the mesh itself."""
+    path = Path(path_s)
+    h = _header(path_s, mtime_ns, size)
+    ug, n = h["ugrid"], h["NumberOfCells"]
+    pts = _appended(path, h, ug["points"], "points")
+    conn = _appended(path, h, ug["connectivity"], "cells")
+    if not n or len(conn) % n or len(pts) % 3:
+        raise ValueError(f"{path.name}: unexpected cell layout")
+    key = hashlib.sha1(repr((len(pts), n, len(conn), ug["origin"], ug["spacing"])).encode())
+    for a in (pts, conn):  # the first, middle and last part of the points and of the cells
+        for s in (0, max(0, len(a) // 2 - 8192), max(0, len(a) - 16384)):
+            key.update(np.ascontiguousarray(a[s:s + 16384]).tobytes())
+    d = config.CACHE_DIR / "vtuidx"
+    d.mkdir(parents=True, exist_ok=True)
+    out = d / f"{key.hexdigest()[:24]}.npy"
+    meta = out.with_suffix(".json")
+    if not (_cached(out) and meta.is_file()):
+        with _building(out):
+            if not (out.is_file() and meta.is_file()):
+                _build_index(pts.reshape(-1, 3), conn.reshape(n, len(conn) // n), ug, out, meta)
+    m = json.loads(meta.read_text())
+    return {"lo": m["lo"], "shape": tuple(m["shape"]), "thin": m["thin"], "index": str(out)}
+
+
+def _build_index(pts: np.ndarray, conn: np.ndarray, ug: dict, out: Path, meta: Path) -> None:
+    o, sp = np.array(ug["origin"], float), np.array(ug["spacing"], float)
+    chunk = 1 << 20
+    pmin, pmax = np.full(3, np.inf), np.full(3, -np.inf)
+    for s in range(0, len(pts), 4 * chunk):
+        q = np.asarray(pts[s:s + 4 * chunk])
+        pmin, pmax = np.minimum(pmin, q.min(axis=0)), np.maximum(pmax, q.max(axis=0))
+    thin = [a for a in range(3) if pmax[a] == pmin[a]]
+    lo = np.rint((pmin - o) / sp).astype(np.int64)
+    shape = np.maximum(np.rint((pmax - pmin) / sp).astype(np.int64), 1)  # x, y, z
+    if int(np.prod(shape)) > _INDEX_MAX:
+        raise ValueError(f"a lattice block of {shape[0]} x {shape[1]} x {shape[2]} cells is too large to index")
+    grid = np.full((shape[2], shape[1], shape[0]), -1, np.int32)
+    for s in range(0, len(conn), chunk):
+        c = np.asarray(conn[s:s + chunk])
+        corner = np.asarray(pts[c.ravel()], np.float64).reshape(len(c), -1, 3).min(axis=1)  # lowest corner of each cell
+        ijk = np.rint((corner - o) / sp).astype(np.int64) - lo
+        if (ijk < 0).any() or (ijk >= shape).any():
+            raise ValueError("cells outside the block grid")
+        grid[ijk[:, 2], ijk[:, 1], ijk[:, 0]] = np.arange(s, s + len(c), dtype=np.int32)
+    head = io.BytesIO()
+    np.lib.format.write_array_header_1_0(head, np.lib.format.header_data_from_array_1_0(grid))
+    _publish(out, [head.getvalue(), grid.data])
+    _publish(meta, [json.dumps({"lo": lo.tolist(), "shape": list(grid.shape),
+                                "thin": thin[0] if thin else None}).encode()])
+
+
+@lru_cache(maxsize=256)
+def _load_index(path_s: str) -> np.ndarray:
+    return np.load(path_s, mmap_mode="r")
+
+
+@lru_cache(maxsize=1024)
+def _refined_header(blocks: tuple[tuple[str, int, int], ...]) -> dict:
+    """Header of the blocks of a refined lattice as one image grid: extent / origin / spacing of
+    the grid at the finest spacing (times h['refined']['step'] when PLANE_MAX asks for it),
+    h['levels'] = the lattice spacings, h['refined']['parts'] = per block {path, factor (its
+    spacing / the finest), offset (z, y, x) of its index grid in finest cells, index, spacing, base}."""
+    hs = [_header(*b) for b in blocks]
+    found = []
+    for b, h in zip(blocks, hs):
+        if "ugrid" not in h or not h["NumberOfCells"]:
+            continue
+        ix, ug = _ugrid_index(*b), h["ugrid"]
+        base = [ug["origin"][a] + ix["lo"][a] * ug["spacing"][a] for a in range(3)]  # lowest corner of the index grid
+        found.append((b[0], ug["spacing"], base, ix))
+    if not found:
+        raise ValueError(f"{Path(blocks[0][0]).name}: no cells")
+    thin = found[0][3]["thin"]
+    live = [a for a in range(3) if a != thin]
+    fine = min(sp[a] for _, sp, _, _ in found for a in live)
+    lo = [min(base[a] for _, _, base, _ in found) for a in range(3)]
+    hi = [max(base[a] + ix["shape"][2 - a] * sp[a] for _, sp, base, ix in found) for a in range(3)]
+    n = [0 if a == thin else int(round((hi[a] - lo[a]) / fine)) for a in range(3)]
+    step = 1
+    while True:
+        dims = [-(-v // step) for v in n]
+        side = sorted(dims[a] for a in live)
+        if side[-1] * side[-2] <= PLANE_MAX:
+            break
+        step *= 2
+    h0 = hs[0]
+    cell_bytes = sum(np.dtype(_DTYPES.get(a["type"], "<f4")).itemsize * a["ncomp"] for a in h0["arrays"])
+    parts = [{"path": p, "factor": int(round(sp[live[0]] / fine)), "spacing": sp[live[0]], "base": base,
+              "offset": tuple(0 if a == thin else int(round((base[a] - lo[a]) / fine)) for a in (2, 1, 0)),
+              "index": ix["index"]} for p, sp, base, ix in found]
+    return {**h0, "extent": [0, dims[0], 0, dims[1], 0, dims[2]], "origin": lo, "spacing": [fine * step] * 3,
+            "size": int(np.prod([max(v, 1) for v in dims])) * cell_bytes,
+            "levels": sorted({p["spacing"] for p in parts}, reverse=True),
+            "refined": {"step": step, "thin": thin, "parts": parts}}
+
+
+class Refined:
+    """Read-only (nz, ny, nx[, c]) view of a refined lattice on the grid of _refined_header;
+    indexing reads only the cells it needs, samples without a cell (solids, outside the lattice)
+    are NaN (0 for integers). parts: (factor, offset (z, y, x), index grid, values (cells[, c]),
+    spacing, base); cells(i) are the values of block i as stored, volume(i) the volume of one of
+    its cells: whole-volume passes go over the cells instead of the (much larger) grid."""
+
+    def __init__(self, parts: list[tuple], dims: tuple[int, int, int], step: int = 1, thin: int | None = None):
+        self.parts, self.step, self.thin = parts, step, thin
+        a0 = parts[0][3]
+        self.dtype = a0.dtype
+        self.shape = tuple(dims) + a0.shape[1:]
+        self.ndim = len(self.shape)
+
+    def __len__(self) -> int:
+        return self.shape[0]
+
+    def __array__(self, dtype=None, copy=None):
+        out = self[:, :, :]
+        return out if dtype is None else out.astype(dtype)
+
+    def cells(self, i: int) -> np.ndarray:
+        return self.parts[i][3]
+
+    def volume(self, i: int) -> float:
+        return float(self.parts[i][4]) ** 3
+
+    def _empty(self, shape) -> np.ndarray:
+        fill = np.nan if np.issubdtype(self.dtype, np.floating) else 0
+        return np.full(shape, fill, self.dtype)
+
+    def _local(self, part: tuple, d: int, i: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Index along axis d of the block's index grid for grid samples i, and which are inside."""
+        if d == self.thin:
+            return np.zeros(i.shape, np.int64), np.ones(i.shape, bool)
+        b = (i.astype(np.int64) * self.step + self.step // 2 - part[1][d]) // part[0]
+        return b, (b >= 0) & (b < part[2].shape[d])
+
+    def __getitem__(self, key):
+        idx3, tail = _split_key(key)
+        if any(isinstance(k, (np.ndarray, list)) for k in idx3) \
+                or all(isinstance(k, (int, np.integer)) for k in idx3):
+            scalar = not any(isinstance(k, (np.ndarray, list)) for k in idx3)
+            gi = np.broadcast_arrays(*[np.atleast_1d(np.asarray(k)) for k in idx3])
+            gi = [np.where(g < 0, g + self.shape[d], g) for d, g in enumerate(gi)]
+            out = self._empty(gi[0].shape + self.shape[3:])
+            for part in self.parts:
+                loc = [self._local(part, d, gi[d]) for d in range(3)]
+                m = loc[0][1] & loc[1][1] & loc[2][1]
+                if not m.any():
+                    continue
+                cid = np.asarray(part[2][loc[0][0][m], loc[1][0][m], loc[2][0][m]])
+                hit = m.copy()
+                hit[m] = cid >= 0
+                out[hit] = part[3][cid[cid >= 0]]
+            if scalar:
+                out = out[0]
+            out = out[(Ellipsis,) + tail] if tail else out
+            return out[()] if not out.shape else out
+        sel, squeeze = [], []
+        for d, k in enumerate(idx3):
+            if isinstance(k, (int, np.integer)):
+                sel.append(np.array([int(k) + (self.shape[d] if k < 0 else 0)]))
+                squeeze.append(d)
+            else:
+                sel.append(np.arange(self.shape[d])[k])
+        out = self._empty(tuple(len(s) for s in sel) + self.shape[3:])
+        for part in self.parts:
+            osl, src, take = [], [], []
+            for d in range(3):
+                b, ok = self._local(part, d, sel[d])
+                pos = np.flatnonzero(ok)
+                if not pos.size:
+                    break
+                b = b[ok]
+                b0 = int(b.min())
+                osl.append(slice(int(pos[0]), int(pos[-1]) + 1))
+                src.append(slice(b0, int(b.max()) + 1))
+                take.append(b - b0)
+            else:
+                cid = np.asarray(part[2][tuple(src)])[np.ix_(*take)]
+                hit = cid >= 0
+                if hit.any():
+                    out[tuple(osl)][hit] = part[3][cid[hit]]
+        if squeeze:
+            out = out.reshape(tuple(n for d, n in enumerate(out.shape) if d not in squeeze))
+        return out[(slice(None),) * (3 - len(squeeze)) + tail] if tail else out
 
 
 def reduce_comp(arr: np.ndarray, comp: str, ncomp: int) -> np.ndarray:
@@ -410,6 +680,8 @@ def _moving_cached(path_s: str, mtime_ns: int, assoc: str) -> bool:
     if va is None:
         return False
     arr = volume_array(path, va["name"])
+    if isinstance(arr, Refined):
+        return any(np.any(np.asarray(arr.cells(i)) != 0) for i in range(len(arr.parts)))
     if np.any(np.asarray(arr[arr.shape[0] // 2]) != 0):  # one layer through the middle settles it almost always
         return True
     step = max(1, int(2e7 // max(1, arr.shape[1] * arr.shape[2] * va["ncomp"])))
@@ -476,20 +748,28 @@ def _volume_mean(path_s: str, mtime_ns: int, name: str, comp: str, mask: bool) -
     # the kind of mask is the same for every slab; asking once also settles the at-rest check
     source = _weight(path, h, a["assoc"], lambda x: x[:1])[1] if mask else "none"
 
-    def part(zs: tuple[int, int]) -> tuple[float, float, int]:
-        z0, z1 = zs
-        v = reduce_comp(np.asarray(arr[z0:z1]), comp, a["ncomp"])
-        w = _weight(path, h, a["assoc"], lambda x: x[z0:z1])[0] if source != "none" else None
+    def part(job) -> tuple[float, float, int]:
+        """Sums of one slab of the grid, or of one run of cells of a refined-lattice block
+        (weighted by the cell volume: the blocks differ in spacing)."""
+        take, vol = job
+        v = reduce_comp(np.asarray(take(arr)), comp, a["ncomp"])
+        w = _weight(path, h, a["assoc"], take)[0] if source != "none" else None
         if w is None:
             w = np.ones(v.shape, np.float32)
         ok = np.isfinite(v) & (w > 0)
         w = np.where(ok, w, np.float32(0))
         v = np.where(ok, v, np.float32(0))
-        return (float(np.dot(v.ravel().astype(np.float64), w.ravel().astype(np.float64))),
-                float(w.sum(dtype=np.float64)), int(ok.sum()))
-    parts = list(_slab_pool.map(part, _slabs(arr)))
+        return (vol * float(np.dot(v.ravel().astype(np.float64), w.ravel().astype(np.float64))),
+                vol * float(w.sum(dtype=np.float64)), int(ok.sum()))
+    if isinstance(arr, Refined):
+        jobs = [(lambda x, i=i, s=s: x.cells(i)[s:s + 4_000_000], arr.volume(i))
+                for i in range(len(arr.parts)) for s in range(0, len(arr.cells(i)), 4_000_000)]
+        cell = 1.0
+    else:
+        jobs = [(lambda x, z0=z0, z1=z1: x[z0:z1], 1.0) for z0, z1 in _slabs(arr)]
+        cell = float(np.prod(h["spacing"]))
+    parts = list(_slab_pool.map(part, jobs))
     total, wsum, count = (sum(p[i] for p in parts) for i in range(3))
-    cell = float(np.prod(h["spacing"]))
     return {"mean": total / wsum if wsum else None, "n_cells": count, "unit": a["unit"],
             "time": h["time"], "masked": source != "none", "mask": source, "fluid_volume": wsum * cell}
 
@@ -584,7 +864,12 @@ def _fluid_bounds(path_s: str, mtime_ns: int) -> dict:
             w = np.asarray(volume_array(path, fr[0])[z0:z1], np.float32)
         fluid = w >= 0.5  # (z, y, x)
         return fluid.any(axis=(1, 2)), fluid.any(axis=(0, 2)), fluid.any(axis=(0, 1))
-    if how != "none":
+    if how != "none" and h.get("refined"):
+        box = _refined_fluid_box(path, h, assoc, fr, by_weight)
+        if box is not None:
+            return {"lo": box[0].tolist(), "hi": box[1].tolist(), "center": ((box[0] + box[1]) / 2).tolist(),
+                    "source": how}
+    elif how != "none":
         parts = list(_slab_pool.map(part, _slabs(volume_array(path, (fr or [_velocity_array(h, assoc)["name"]])[0]))))
         along = (np.logical_or.reduce([p[2] for p in parts]), np.logical_or.reduce([p[1] for p in parts]),
                  np.concatenate([p[0] for p in parts]))  # x, y, z
@@ -596,6 +881,34 @@ def _fluid_bounds(path_s: str, mtime_ns: int) -> dict:
     lo, hi = so + lo_i * sp, so + hi_i * sp
     return {"lo": lo.tolist(), "hi": hi.tolist(), "center": ((lo + hi) / 2).tolist(),
             "source": source}
+
+
+def _refined_fluid_box(path: Path, h: dict, assoc: str, fr: list[str], by_weight: bool):
+    """(lo, hi) = centres of the outermost fluid cells of a refined lattice, None without fluid:
+    read from the cells of each block and its index grid, never from the grid of the whole lattice."""
+    ref = volume_array(path, (fr or [_velocity_array(h, assoc)["name"]])[0])
+    lo, hi = np.full(3, np.inf), np.full(3, -np.inf)
+    for i, (_, _, index, _, sp, base) in enumerate(ref.parts):
+        w = _weight(path, h, assoc, lambda a: a.cells(i))[0] if by_weight else None
+        if w is None:
+            w = np.asarray(volume_array(path, fr[0]).cells(i), np.float32)
+        fluid = w >= 0.5
+        if not fluid.any():
+            continue
+        step = max(1, int(4e6 // max(1, index.shape[1] * index.shape[2])))
+        seen = [np.zeros(n, bool) for n in index.shape]  # z, y, x
+        for z in range(0, index.shape[0], step):
+            cid = np.asarray(index[z:z + step])
+            f = np.zeros(cid.shape, bool)
+            f[cid >= 0] = fluid[cid[cid >= 0]]
+            seen[0][z:z + step] |= f.any(axis=(1, 2))
+            seen[1] |= f.any(axis=(0, 2))
+            seen[2] |= f.any(axis=(0, 1))
+        for ax in range(3):
+            at = np.flatnonzero(seen[2 - ax])
+            lo[ax] = min(lo[ax], base[ax] + (at[0] + 0.5) * sp)
+            hi[ax] = max(hi[ax], base[ax] + (at[-1] + 0.5) * sp)
+    return (lo, hi) if np.isfinite(lo).all() else None
 
 
 def line_profile(path: Path, name: str, comp: str, p0: list[float], p1: list[float],
@@ -755,7 +1068,7 @@ def _prune(every: float = 600.0) -> None:
         return
     _pruned_at = now
     files = []
-    for kind in ("surf", "iso", "stream"):
+    for kind in ("surf", "iso", "stream", "vtuidx"):
         try:
             entries = list(os.scandir(config.CACHE_DIR / kind))
         except OSError:
@@ -926,6 +1239,9 @@ def stop_warming() -> None:
         _warm_queue.clear()
 
 
+_ISO_MAX = 6e7  # samples an isosurface / streamline grid of a refined lattice is thinned to
+
+
 def isosurface_stl(path: Path, name: str, comp: str, level: float,
                    stride: int = 1, max_tris: int = 600_000, fmt: str = "stl") -> Path:
     """Isosurface of a .vti array at level (flying edges), cached as STL or indexed mesh."""
@@ -946,9 +1262,12 @@ def _isosurface(path: Path, name: str, comp: str, level: float, stride: int, max
     h = header(path)
     a = find_array(h, name)
     arr = volume_array(path, name)
+    if isinstance(arr, Refined):  # the grid of a refined lattice has many more samples than cells
+        stride = max(stride, int(np.ceil((np.prod(arr.shape[:3]) / _ISO_MAX) ** (1 / 3))))
     sl = (slice(None, None, stride),) * 3
     vol = np.ascontiguousarray(reduce_comp(np.asarray(arr[sl]), comp, a["ncomp"]),
                                np.float32)
+    np.nan_to_num(vol, copy=False)  # samples without a cell count as 0, like the solids of a .vti
     img = vtk.vtkImageData()
     img.SetDimensions(vol.shape[2], vol.shape[1], vol.shape[0])
     img.SetOrigin(*sample_origin(h, a["assoc"]))
@@ -1009,6 +1328,8 @@ def _streamlines(path: Path, name: str, axis: int | None, pos: float | None,
     speed = np.zeros(0, np.float32)
     offsets = np.zeros(1, np.uint32)
     if len(seeds):
+        if isinstance(arr, Refined):
+            stride = max(stride, int(np.ceil((np.prod(arr.shape[:3]) / _ISO_MAX) ** (1 / 3))))
         sl = (slice(None, None, stride),) * 3
         sub = np.asarray(arr[sl], np.float32)
         nz, ny, nx = sub.shape[:3]

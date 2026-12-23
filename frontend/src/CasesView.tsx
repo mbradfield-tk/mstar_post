@@ -233,8 +233,8 @@ export default memo(function CasesView({ project, onChange, active = true }: {
   };
 
   const exportTable = () => download(`${project.id}_cases.csv`, toCsv(
-    ["case", "case_id", "included", "solver", "completion_pct", "jobs", "end_time_s", ...cols],
-    project.cases.map((c) => [c.id, c.uid ?? "", c.included, solves?.[c.id]?.state ?? "", solves?.[c.id]?.completion_pct ?? "",
+    ["case", "case_id", "reactor", "included", "solver", "completion_pct", "jobs", "end_time_s", ...cols],
+    project.cases.map((c) => [c.id, c.uid ?? "", c.reactor?.name ?? "", c.included, solves?.[c.id]?.state ?? "", solves?.[c.id]?.completion_pct ?? "",
       (jobs?.[c.id] ?? []).map((j) => `${j.label} (${j.done} done${j.other ? `, ${j.other} other` : ""})`).join("; "),
       c.info?.end_time_s ?? "", ...cols.map((k) => c.info?.settings?.[k] ?? "")])));
 
@@ -277,6 +277,7 @@ export default memo(function CasesView({ project, onChange, active = true }: {
             <th title="selected: used by Run, Plots, Viewer and the case time series">sel.</th>
             <th title="reference case for % differences">ref</th>
             <th>case</th><th title="unique case ID across all projects (stored in mstar_post_case.json in the case folder)">ID</th>
+            <th title="the reactor the case models: chosen from the Mixing Lab reactors or entered on the Run tab (Reactors), kept with the case">reactor</th>
             <th title="M-Star solver state from the newest mstar-run-*.txt log in the case folder (hover a tag for details); refreshed every 30 s">solver</th>
             <th title="jobs (Run tab) that included this case: count of finished runs per job type; hover for the runs">jobs run</th>
             <th>simulated [s]</th><th>outputs</th>
@@ -289,7 +290,7 @@ export default memo(function CasesView({ project, onChange, active = true }: {
               <tr key={`g-${g}`} className="group">
                 <td><input type="checkbox" checked={cs.every((c) => c.included)} disabled={ro}
                            onChange={(e) => setIncluded(cs.map((c) => c.id), e.target.checked)} /></td>
-                <td colSpan={7 + cols.length}><b>{g}</b> <span className="muted">({cs.length})</span></td>
+                <td colSpan={8 + cols.length}><b>{g}</b> <span className="muted">({cs.length})</span></td>
               </tr>
             ),
             ...cs.map((c) => (
@@ -302,6 +303,8 @@ export default memo(function CasesView({ project, onChange, active = true }: {
                   {c.info?.error && <span className="error"> {c.info.error}</span>}</td>
                 <td className="mono small nowrap" title={c.id_written === false ? "the case folder is not writable: the id is stored in the project only" : "written to mstar_post_case.json in the case folder"}>
                   {c.uid ?? ""}{c.id_written === false && <span className="tag">not in folder</span>}</td>
+                <td className="nowrap" title={c.reactor ? (c.reactor.id ? `Mixing Lab reactor ${c.reactor.id}` : "name entered by hand") : "not named yet: asked for on the Run tab before a calculation"}>
+                  {c.reactor?.name ?? <span className="muted">&ndash;</span>}</td>
                 <td className="nowrap"><SolveTag s={solves?.[c.id]} /></td>
                 <td className="small"><JobTags jobs={jobs?.[c.id]} /></td>
                 <td className="num">{fmt(simTime(c).end)}</td>

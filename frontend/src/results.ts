@@ -55,6 +55,17 @@ export const KEY_METRICS: [RegExp, string][] = [
   [/^UA \[/, "UA"],
   [/^U \[/, "U"],
   [/^Q_wall \[/, "Q wall"],
+  // PIMC compartment model: volume and mean dissipation of the five compartments
+  [/^Volume, Internal bottom \[/, "V internal bottom"],
+  [/^Volume, Rotating \[/, "V rotating"],
+  [/^Volume, External bottom \[/, "V external bottom"],
+  [/^Volume, Wall \[/, "V wall"],
+  [/^Volume, Bulk \[/, "V bulk"],
+  [/^Mean dissipation, Internal bottom \[/, "eps internal bottom"],
+  [/^Mean dissipation, Rotating \[/, "eps rotating"],
+  [/^Mean dissipation, External bottom \[/, "eps external bottom"],
+  [/^Mean dissipation, Wall \[/, "eps wall"],
+  [/^Mean dissipation, Bulk \[/, "eps bulk"],
   [/^global mean \(/, "Zoner global mean"],
   [/^eta2 between blocks \(/, "eta2 between blocks"],
   [/^CV \(/, "CV"],
@@ -67,7 +78,10 @@ export const KEY_METRICS: [RegExp, string][] = [
 ];
 export const MAX_METRICS = 10;
 // case operating conditions (keys of case_info.settings) shown in front of the results
-export const COND = [{ key: "Volume [L]", label: "Volume", unit: "L" }, { key: "Agitator speed [rpm]", label: "Speed", unit: "rpm" }];
+// and the reactor named for the case (Run tab; kept with the case, not a setting of input.xml)
+export const REACTOR = "Reactor";
+export const COND = [{ key: REACTOR, label: "Reactor", unit: "" }, { key: "Volume [L]", label: "Volume", unit: "L" },
+  { key: "Agitator speed [rpm]", label: "Speed", unit: "rpm" }];
 
 export type Cell = string | number | null;
 export type Column = { col: string; source: string; group?: string };
@@ -104,7 +118,8 @@ export const runStamp = (r: Run) => `${r.name}@${r.finished_at ?? ""}@${r.create
 const finished = (r: Run) => r.status !== "queued" && r.status !== "running";
 
 export const condOf = (project: Project, c: string, key: string): number | string | null => {
-  const v = project.cases.find((x) => x.id === c)?.info?.settings?.[key];
+  const pc = project.cases.find((x) => x.id === c);
+  const v = key === REACTOR ? pc?.reactor?.name : pc?.info?.settings?.[key];
   return typeof v === "number" || typeof v === "string" ? v : null;
 };
 

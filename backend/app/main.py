@@ -71,7 +71,7 @@ class _Compress:
 
 
 app.add_middleware(_Compress, minimum_size=4096, compresslevel=6)
-for r in (auth.router, fs.router, projects.router, projects.catalog, case.router, jobs_router.router, gpus.router,
+for r in (auth.router, fs.router, projects.router, projects.catalog, projects.reactor_list, case.router, jobs_router.router, gpus.router,
           movie.router):
     app.include_router(r)
 
